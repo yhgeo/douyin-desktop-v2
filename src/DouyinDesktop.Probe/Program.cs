@@ -516,6 +516,176 @@ if (args.Length > 0 && args[0] == "whoami")
     return 0;
 }
 
+// 播放上报：看能不能把"看了多久"回传给推荐系统
+// dotnet run --project src/DouyinDesktop.Probe -- report [aweme_id]
+if (args.Length > 0 && args[0] == "report")
+{
+    Console.OutputEncoding = System.Text.Encoding.UTF8;
+    using var c = DouyinClient.Create();
+    c.Log += m => Console.WriteLine("    " + m);
+
+    string aid = args.Length > 1 ? args[1] : "";
+    if (aid.Length == 0)
+    {
+        var one = await c.GetFeedAsync(1);
+        if (!one.Success) { Console.WriteLine("拿不到作品 id：" + one.Message); return 1; }
+        aid = one.Items[0].Id;
+    }
+    Console.WriteLine("目标作品：" + aid);
+
+    var combos = new (string Name, string Path, KeyValuePair<string, string>[] Q)[]
+    {
+        ("A. aweme/stats aweme_id+play_delta", "/aweme/v1/web/aweme/stats/", new[]
+        {
+            new KeyValuePair<string, string>("aweme_id", aid),
+            new KeyValuePair<string, string>("play_delta", "5000"),
+        }),
+        ("B. aweme/stats item_id+stats_type", "/aweme/v1/web/aweme/stats/", new[]
+        {
+            new KeyValuePair<string, string>("item_id", aid),
+            new KeyValuePair<string, string>("play_delta", "5000"),
+            new KeyValuePair<string, string>("stats_type", "1"),
+        }),
+        ("C. aweme/stat", "/aweme/v1/web/aweme/stat/", new[]
+        {
+            new KeyValuePair<string, string>("aweme_id", aid),
+            new KeyValuePair<string, string>("play_delta", "5000"),
+        }),
+        ("D. aweme/statistics", "/aweme/v1/web/aweme/statistics/", new[]
+        {
+            new KeyValuePair<string, string>("aweme_id", aid),
+            new KeyValuePair<string, string>("play_delta", "5000"),
+        }),
+        ("E. aweme/report", "/aweme/v1/web/aweme/report/", new[]
+        {
+            new KeyValuePair<string, string>("aweme_id", aid),
+            new KeyValuePair<string, string>("play_delta", "5000"),
+        }),
+    };
+
+    foreach (var (name, path, q) in combos)
+    {
+        try
+        {
+            // 先 GET，再 POST——`Unsupported path(Janus)` 在 GET 上出现，
+            // 很可能只是方法不对（listcollection 就是这么骗人的）
+            var (st, body) = await c.GetRawAsync(path, q, useWebSign: true);
+            string snippet = body.Length > 120 ? body[..120].Replace('\n', ' ') : body;
+            Console.WriteLine($"{name}\n   GET  HTTP {st}  {body.Length} 字节  {snippet}");
+
+            string form = string.Join("&", q.Select(kv => $"{kv.Key}={Uri.EscapeDataString(kv.Value)}"));
+            var (st2, body2) = await c.PostRawAsync(path, form, q, useWebSign: true);
+            string snippet2 = body2.Length > 120 ? body2[..120].Replace('\n', ' ') : body2;
+            Console.WriteLine($"        POST HTTP {st2}  {body2.Length} 字节  {snippet2}");
+        }
+        catch (Exception ex) { Console.WriteLine($"{name}\n   异常：{ex.Message}"); }
+        await Task.Delay(1000);
+    }
+    return 0;
+}
+
+// 手机端推荐流探测：/aweme/v1/feed/ 走 App 签名，看能不能纯 HTTP 打通
+// dotnet run --project src/DouyinDesktop.Probe -- mobilefeed
+if (args.Length > 0 && args[0] == "mobilefeed")
+{
+    Console.OutputEncoding = System.Text.Encoding.UTF8;
+    using var c = DouyinClient.Create();
+    c.Log += m => Console.WriteLine("    " + m);
+
+    var combos = new (string Name, string Path, KeyValuePair<string, string>[] Q)[]
+    {
+        ("A. /aweme/v1/feed/ android", "/aweme/v1/feed/", new[]
+        {
+            new KeyValuePair<string, string>("device_platform", "android"),
+            new KeyValuePair<string, string>("aid", "1128"),
+            new KeyValuePair<string, string>("count", "6"),
+            new KeyValuePair<string, string>("version_code", "290100"),
+        }),
+        ("B. /aweme/v1/feed/ webapp", "/aweme/v1/feed/", new[]
+        {
+            new KeyValuePair<string, string>("device_platform", "webapp"),
+            new KeyValuePair<string, string>("aid", "6383"),
+            new KeyValuePair<string, string>("count", "6"),
+        }),
+        ("C. /aweme/v1/web/feed/", "/aweme/v1/web/feed/", new[]
+        {
+            new KeyValuePair<string, string>("count", "6"),
+        }),
+        ("D. /aweme/v1/web/tab/feed/ mobile_ua", "/aweme/v1/web/tab/feed/", new[]
+        {
+            new KeyValuePair<string, string>("count", "6"),
+            new KeyValuePair<string, string>("refresh_index", "1"),
+        }),
+    };
+
+    foreach (var (name, path, q) in combos)
+    {
+        try
+        {
+            var (st, body) = await c.GetRawAsync(path, q, useWebSign: true);
+            string snippet = body.Length > 200 ? body[..200].Replace('\n', ' ') : body;
+            Console.WriteLine($"{name}\n   HTTP {st}  {body.Length} 字节  {snippet}");
+        }
+        catch (Exception ex) { Console.WriteLine($"{name}\n   异常：{ex.Message}"); }
+        await Task.Delay(1200);
+    }
+    return 0;
+}
+
+// listcollection（默认收藏夹）：浏览器用的是 POST，之前用 GET 才 404
+// dotnet run --project src/DouyinDesktop.Probe -- listcollection
+if (args.Length > 0 && args[0] == "listcollection")
+{
+    Console.OutputEncoding = System.Text.Encoding.UTF8;
+    using var c = DouyinClient.Create();
+    c.Log += m => Console.WriteLine("    " + m);
+
+    var bodies = new (string Name, string Body)[]
+    {
+        ("A. 空 body", ""),
+        ("B. count=20&cursor=0", "count=20&cursor=0"),
+        ("C. count=20", "count=20"),
+        ("D. count=20&cursor=0&collects_id=0", "count=20&cursor=0&collects_id=0"),
+        ("E. max_cursor=0&count=20", "max_cursor=0&count=20"),
+    };
+
+    foreach (var (name, formBody) in bodies)
+    {
+        try
+        {
+            var (st, body) = await c.PostRawAsync("/aweme/v1/web/aweme/listcollection/", formBody);
+
+            string info = "";
+            if (body.Length > 0 && body.TrimStart()[0] == '{')
+            {
+                try
+                {
+                    using var doc = JsonDocument.Parse(body);
+                    var root = doc.RootElement;
+                    if (root.TryGetProperty("status_code", out var sc)) info += $"code={sc} ";
+                    if (root.TryGetProperty("aweme_list", out var al))
+                        info += al.ValueKind == JsonValueKind.Null
+                            ? "aweme_list=null "
+                            : $"aweme_list={al.GetArrayLength()} 条 ";
+                    if (root.TryGetProperty("has_more", out var hm)) info += $"has_more={hm} ";
+                    if (root.TryGetProperty("cursor", out var cu)) info += $"cursor={cu} ";
+                }
+                catch (JsonException) { }
+            }
+
+            Console.WriteLine($"{name}\n   HTTP {st}  {body.Length} 字节  {info}");
+            if (body.Length < 300) Console.WriteLine("   " + body);
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"{name}\n   异常：{ex.Message}");
+        }
+
+        await Task.Delay(1200);
+    }
+    return 0;
+}
+
 // 收藏夹探测：试各种参数组合，找"默认收藏夹"
 // dotnet run --project src/DouyinDesktop.Probe -- collectsprobe
 if (args.Length > 0 && args[0] == "collectsprobe")

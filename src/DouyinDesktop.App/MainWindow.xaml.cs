@@ -262,7 +262,11 @@ public partial class MainWindow : Window
         _feed = _recommendFeed;
         CommentList.ItemsSource = _commentVms;
         LoadWatched();
-        Closed += (_, _) => SaveWatched();
+        Closed += (_, _) =>
+        {
+            ReportPlayback();   // 关窗口时把最后这条的时长也报上去
+            SaveWatched();
+        };
 
         // 评论区的滚动条会被 ScrollViewer 的布局反复重置成系统宽度（实测 16.8px），
         // 设一次不够——2.5 秒后又被改回去。这里每次布局后纠正一遍。
@@ -998,13 +1002,12 @@ public partial class MainWindow : Window
                 }
                 else
                 {
-                    string collectsId = await _client.GetDefaultCollectsIdAsync();
-                    if (collectsId.Length == 0)
-                    {
-                        SetStatus("没有找到收藏夹（可能未登录，或者确实没收藏过）");
-                        return;
-                    }
-                    page = await _client.GetCollectedAsync(collectsId, cursor, _settings.FeedBatchSize);
+                    // 默认收藏夹（全部收藏）。
+                    //
+                    // 原来取 `collects/list` 的第一个夹子——那只是**自建夹子之一**，
+                    // 不是用户要的"默认"。默认夹子走的是 `aweme/listcollection/`，
+                    // 而且必须用 **POST**（GET 会回 404 Unsupported path(Janus)）。
+                    page = await _client.GetAllCollectedAsync(cursor, _settings.FeedBatchSize);
                 }
 
                 if (!page.Success)
@@ -1131,17 +1134,31 @@ public partial class MainWindow : Window
                     // 只用 module/feed 时服务端推荐位有限，反复"换一批"容易拿到同一批，
                     // 表现就是"刷新后全是重复"。
                     FeedResult result;
-                    if (round % 2 == 1)
+                    switch (_settings.FeedSource)
                     {
-                        result = await _client.GetFeedScrollAsync(
-                            _settings.FeedBatchSize, _refreshIndex++, "tab/feed");
-                    }
-                    else
-                    {
-                        // 注意传的是 _watched（跨换一批/重启保留），不是 _presented。
-                        // 传 _presented 的话，按 R 换一批清空它 = presented_ids 变空，
-                        // 服务端按新用户给默认推荐，和刚才看的几乎一样。
-                        result = await _client.GetFeedAsync(_settings.FeedBatchSize, _watched);
+                        case "module":
+                            result = await _client.GetFeedAsync(_settings.FeedBatchSize, _watched);
+                            break;
+
+                        case "tab":
+                            result = await _client.GetFeedScrollAsync(
+                                _settings.FeedBatchSize, _refreshIndex++, "tab/feed");
+                            break;
+
+                        case "related":
+                            // 以当前这条为种子。首屏还没播过任何视频时没有种子，
+                            // 回退 module/feed（否则首屏永远是空的）。
+                            result = _index >= 0 && _index < _items.Count
+                                ? await _client.GetRelatedAsync(_items[_index].Id, _settings.FeedBatchSize)
+                                : await _client.GetFeedAsync(_settings.FeedBatchSize, _watched);
+                            break;
+
+                        default:   // auto：两个接口交替
+                            result = round % 2 == 1
+                                ? await _client.GetFeedScrollAsync(
+                                    _settings.FeedBatchSize, _refreshIndex++, "tab/feed")
+                                : await _client.GetFeedAsync(_settings.FeedBatchSize, _watched);
+                            break;
                     }
                     rounds++;
 
@@ -1214,9 +1231,14 @@ public partial class MainWindow : Window
                 return;      // 已经并入列表了，不用再走下面统一的处理
             }
 
-            // 标签过滤：用户配了"只看/屏蔽"就在这里筛掉。
-            // 抖音标签覆盖率实测 84%，剩下 16% 没标签的，白名单模式下会被丢。
-            got = ApplyTagFilter(got);
+            // 标签过滤**只对推荐流生效**。
+            //
+            // 喜欢/收藏/关注/搜索/作者主页是"我明确要看的东西"，
+            // 按内容偏好筛掉等于凭空丢数据。
+            // 用户报的"喜欢页随机缺几条"就是这个原因：
+            // 默认分组屏蔽了 AI / 短剧 / 三角洲 / 王者荣耀 等标签，
+            // 喜欢里凡是带这些标签的视频全被静默丢掉，看起来就像随机缺失。
+            if (!_likesMode && !_collectMode) got = ApplyTagFilter(got);
 
             foreach (var a in got)
             {
@@ -1816,15 +1838,51 @@ public partial class MainWindow : Window
 
     // ================= 播放 =================
 
+    /// <summary>当前这条的起播时间，切走时算 play_delta 上报给推荐系统。</summary>
+    private DateTime _playStartedAt;
+    private string _playReportId = "";
+
+    /// <summary>
+    /// 上报上一条的观看时长。
+    ///
+    /// 抖音推荐靠**观看时长**算兴趣权重：只点开不上报，服务端只知道"你看过"，
+    /// 不知道你看了 3 秒还是 3 分钟，画像一直很浅，推荐就容易停在热门泛内容上。
+    /// 失败静默，绝不阻塞切换。
+    /// </summary>
+    private void ReportPlayback()
+    {
+        if (_playReportId.Length == 0) return;
+
+        long ms = (long)(DateTime.UtcNow - _playStartedAt).TotalMilliseconds;
+        string id = _playReportId;
+        _playReportId = "";
+
+        // 不到 1.5 秒算"划过去了"，报了反而污染兴趣；超过 10 分钟按 10 分钟算
+        if (ms < 1500) return;
+        if (ms > 600_000) ms = 600_000;
+
+        _ = Task.Run(async () =>
+        {
+            try { await _client.ReportPlayAsync(id, ms); }
+            catch { /* 上报失败不影响任何东西 */ }
+        });
+    }
+
     private async Task PlayIndexAsync(int index, bool force = false)
     {
         if (index < 0 || index >= _items.Count) return;
 
         var item = _items[index];
 
+        // 先把上一条的观看时长报上去，再开始新的
+        ReportPlayback();
+
         // 真正播了才算"看过"。放这里而不是只在加载时记：
         // 启动恢复现场时不会走 LoadFeedAsync，只在加载处记会漏掉整段恢复的内容。
         MarkWatched(item);
+
+        _playReportId = item.Id;
+        _playStartedAt = DateTime.UtcNow;
 
         // 图集作品没有视频流，走图片展示
         if (item.IsImagePost)

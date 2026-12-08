@@ -866,6 +866,75 @@ public sealed class DouyinClient : IDisposable
         => await DiggRawAsync(awemeId, like, ct) == 0;
 
     /// <summary>
+    /// 播放上报：把"这条看了多久"回传给抖音。
+    ///
+    /// 推荐系统靠观看时长算兴趣权重——只看不报，服务端只知道你"点开过"，
+    /// 不知道你看了 3 秒还是 3 分钟，画像就一直很浅，推荐容易停在热门泛内容上。
+    ///
+    /// 接口：`POST /aweme/v1/web/aweme/stats/`，参数 `aweme_id` + `play_delta`（毫秒）。
+    /// ⚠️ **必须 POST**：GET 会回 `404 Unsupported path(Janus)`，
+    /// 和 `aweme/listcollection/` 一样的坑（看着像没这个路由，其实是方法不对）。
+    /// 实测 `status_code=0`。
+    ///
+    /// 失败不影响播放，调用方直接 fire-and-forget。
+    /// </summary>
+    public async Task<bool> ReportPlayAsync(
+        string awemeId, long playMs, CancellationToken ct = default)
+    {
+        if (string.IsNullOrEmpty(awemeId) || playMs <= 0) return false;
+
+        var session = await EnsureSessionAsync(ct: ct);
+
+        var ps = new List<KeyValuePair<string, string>>
+        {
+            new("device_platform", "webapp"),
+            new("aid", "6383"),
+            new("channel", "channel_pc_web"),
+            new("aweme_id", awemeId),
+            new("play_delta", playMs.ToString()),
+        };
+        ps.AddRange(_profile.PlatformParams());
+        ps.Add(new("webid", _profile.EffectiveWebId));
+
+        string uifid = session.EffectiveUifid;
+        if (!string.IsNullOrEmpty(uifid)) ps.Add(new("uifid", uifid));
+        ps.Add(new("msToken", session.MsToken));
+
+        string query = UrlCodec.ToQuery(ps);
+        string abogus = _signer.SignQuery(query, "", "www.douyin.com");
+        query += $"&a_bogus={UrlCodec.Quote(abogus)}" +
+                 $"&verifyFp={session.EffectiveSvWebId}&fp={session.EffectiveSvWebId}";
+
+        string url = WebSign.SignUrl(
+            "https://www.douyin.com/aweme/v1/web/aweme/stats/", query, uifid);
+
+        using var req = new HttpRequestMessage(HttpMethod.Post, url)
+        {
+            // 参数同时放 body：浏览器这两条接口都是表单提交
+            Content = new StringContent(
+                $"aweme_id={awemeId}&play_delta={playMs}",
+                System.Text.Encoding.UTF8, "application/x-www-form-urlencoded"),
+        };
+        AddBrowserHeaders(req, session);
+
+        try
+        {
+            using var resp = await _http.SendAsync(req, ct);
+            string body = await resp.Content.ReadAsStringAsync(ct);
+            if (!resp.IsSuccessStatusCode) return false;
+
+            bool ok = body.Contains("\"status_code\":0", StringComparison.Ordinal);
+            if (ok) Log?.Invoke($"[上报] {awemeId} 看了 {playMs / 1000.0:0.#} 秒");
+            return ok;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            Log?.Invoke("[上报] 失败：" + ex.Message);
+            return false;
+        }
+    }
+
+    /// <summary>
     /// 登录态失效时触发。
     ///
     /// 抖音对过期的登录态**不返回错误码**，而是静默返回空 body，
@@ -1762,6 +1831,104 @@ public sealed class DouyinClient : IDisposable
         return await GetPagedAsync("/aweme/v1/web/collects/video/list/", ps, "cursor", ct);
     }
 
+    /// <summary>
+    /// 默认收藏夹（全部收藏，就是手机端那个"默认收藏夹"）。
+    ///
+    /// ⚠️ **必须用 POST**。这条接口用 GET 会回 `404 Unsupported path(Janus)`，
+    /// 看起来像"网关没这个路由"，其实只是方法不对——
+    /// 2026-10-26 就是被这个骗了，写成"接口不存在"；12-08 抓包才看到浏览器发的是
+    /// **POST 表单**（`Content-Type: application/x-www-form-urlencoded`）。
+    ///
+    /// 参数走 body：`count=20&cursor=0`；cursor 从响应里取（毫秒时间戳）。
+    /// 和 `collects/video/list` 的区别：那条要 `collects_id`（某个自建夹子），
+    /// 这条不传 id，给的是**全部收藏**。
+    /// </summary>
+    public async Task<PagedResult> GetAllCollectedAsync(
+        string cursor = "0", int count = 20, CancellationToken ct = default)
+    {
+        var session = await EnsureSessionAsync(ct: ct);
+
+        var ps = new List<KeyValuePair<string, string>>
+        {
+            new("device_platform", "webapp"),
+            new("aid", "6383"),
+            new("channel", "channel_pc_web"),
+            new("publish_video_strategy_type", "2"),
+        };
+        ps.AddRange(_profile.PlatformParams());
+        ps.Add(new("webid", _profile.EffectiveWebId));
+
+        string uifid = session.EffectiveUifid;
+        if (!string.IsNullOrEmpty(uifid)) ps.Add(new("uifid", uifid));
+        ps.Add(new("msToken", session.MsToken));
+
+        string query = UrlCodec.ToQuery(ps);
+        string abogus = _signer.SignQuery(query, "", "www.douyin.com");
+        query += $"&a_bogus={UrlCodec.Quote(abogus)}" +
+                 $"&verifyFp={session.EffectiveSvWebId}&fp={session.EffectiveSvWebId}";
+
+        string url = WebSign.SignUrl(
+            "https://www.douyin.com/aweme/v1/web/aweme/listcollection/", query, uifid);
+
+        using var req = new HttpRequestMessage(HttpMethod.Post, url)
+        {
+            Content = new StringContent($"count={count}&cursor={cursor}",
+                System.Text.Encoding.UTF8, "application/x-www-form-urlencoded"),
+        };
+        AddBrowserHeaders(req, session);
+
+        // 收藏页的 Referer 是 user/self?showTab=favorite_collection，
+        // 换成别的会被当成异常请求
+        req.Headers.Remove("Referer");
+        req.Headers.TryAddWithoutValidation("Referer",
+            "https://www.douyin.com/user/self?showTab=favorite_collection");
+        req.Headers.TryAddWithoutValidation("Origin", "https://www.douyin.com");
+        req.Headers.TryAddWithoutValidation("x-secsdk-csrf-token", "DOWNGRADE");
+
+        var sw = Stopwatch.StartNew();
+        try
+        {
+            using var resp = await _http.SendAsync(req, ct);
+            string body = await resp.Content.ReadAsStringAsync(ct);
+            sw.Stop();
+            PickUpTokens(resp, session);
+
+            if (!resp.IsSuccessStatusCode)
+                return PagedResult.Fail($"HTTP {(int)resp.StatusCode}，{body.Length} 字节", sw.ElapsedMilliseconds);
+
+            var items = ParseFeed(body);
+            string next = "";
+            bool hasMore = false;
+
+            try
+            {
+                using var doc = JsonDocument.Parse(body);
+                if (doc.RootElement.TryGetProperty("cursor", out var c) && c.ValueKind == JsonValueKind.Number)
+                    next = c.GetInt64().ToString();
+                if (doc.RootElement.TryGetProperty("has_more", out var hm))
+                    hasMore = hm.ValueKind switch
+                    {
+                        JsonValueKind.Number => hm.GetInt64() != 0,
+                        JsonValueKind.True => true,
+                        _ => false,
+                    };
+            }
+            catch (JsonException) { }
+
+            if (items.Count == 0)
+                return PagedResult.Fail($"没有内容（{body.Length} 字节）", sw.ElapsedMilliseconds);
+
+            Log?.Invoke($"默认收藏夹 {items.Count} 条 / {sw.ElapsedMilliseconds}ms");
+            return new PagedResult(items, true, "", sw.ElapsedMilliseconds, next, hasMore);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            sw.Stop();
+            Log?.Invoke("默认收藏夹失败：" + ex.Message);
+            return PagedResult.Fail(ex.Message, sw.ElapsedMilliseconds);
+        }
+    }
+
     /// <summary>喜欢/收藏共用的请求+解析（都要 webSign）。</summary>
     private async Task<PagedResult> GetPagedAsync(
         string path, List<KeyValuePair<string, string>> ps,
@@ -1887,6 +2054,63 @@ public sealed class DouyinClient : IDisposable
         string ttToken = CookieValue(session.LoginCookies, "x_tt_token");
         if (ttToken.Length > 0)
             req.Headers.TryAddWithoutValidation("x-tt-token", ttToken);
+
+        using var resp = await _http.SendAsync(req, ct);
+        string body = await resp.Content.ReadAsStringAsync(ct);
+        return ((int)resp.StatusCode, body);
+    }
+
+    /// <summary>
+    /// 诊断用：POST 表单到任意 `/aweme/v1/web/` 路径。
+    ///
+    /// 有些接口**只认 POST**：`aweme/listcollection/` 用 GET 会回
+    /// `404 Unsupported path(Janus)`，看着像"没这个路由"，其实是方法不对。
+    /// 这个坑踩过一次（2026-10-26 结论写成"接口不存在"，12-08 抓包才发现是 POST）。
+    /// </summary>
+    public async Task<(int Status, string Body)> PostRawAsync(
+        string path, string formBody,
+        IEnumerable<KeyValuePair<string, string>>? extra = null,
+        bool useWebSign = true, string? referer = null, CancellationToken ct = default)
+    {
+        var session = await EnsureSessionAsync(ct: ct);
+
+        var ps = new List<KeyValuePair<string, string>>
+        {
+            new("device_platform", "webapp"),
+            new("aid", "6383"),
+            new("channel", "channel_pc_web"),
+        };
+        if (extra is not null) ps.AddRange(extra);
+        ps.AddRange(_profile.PlatformParams());
+        ps.Add(new("webid", _profile.EffectiveWebId));
+
+        string uifid = session.EffectiveUifid;
+        if (!string.IsNullOrEmpty(uifid)) ps.Add(new("uifid", uifid));
+        ps.Add(new("msToken", session.MsToken));
+
+        string query = UrlCodec.ToQuery(ps);
+        string abogus = _signer.SignQuery(query, "", "www.douyin.com");
+        query += $"&a_bogus={UrlCodec.Quote(abogus)}" +
+                 $"&verifyFp={session.EffectiveSvWebId}&fp={session.EffectiveSvWebId}";
+
+        string url = useWebSign
+            ? WebSign.SignUrl("https://www.douyin.com" + path, query, session.EffectiveUifid)
+            : "https://www.douyin.com" + path + "?" + query;
+
+        using var req = new HttpRequestMessage(HttpMethod.Post, url)
+        {
+            Content = new StringContent(formBody ?? "",
+                System.Text.Encoding.UTF8, "application/x-www-form-urlencoded"),
+        };
+        AddBrowserHeaders(req, session);
+        AddSecsdkHeaders(req);
+
+        // 收藏页的 Referer 是 user/self?showTab=favorite_collection
+        req.Headers.Remove("Referer");
+        req.Headers.TryAddWithoutValidation("Referer",
+            referer ?? "https://www.douyin.com/user/self?showTab=favorite_collection");
+        req.Headers.TryAddWithoutValidation("Origin", "https://www.douyin.com");
+        req.Headers.TryAddWithoutValidation("x-secsdk-csrf-token", "DOWNGRADE");
 
         using var resp = await _http.SendAsync(req, ct);
         string body = await resp.Content.ReadAsStringAsync(ct);

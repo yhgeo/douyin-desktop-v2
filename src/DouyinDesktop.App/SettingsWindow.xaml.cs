@@ -47,6 +47,8 @@ public partial class SettingsWindow : Window
 
         InitTagGroups(settings);
 
+        UpdateFeedSourceButtons();
+
         RefreshTasteCountButtons();
 
         ShowBackupState();
@@ -767,8 +769,38 @@ public partial class SettingsWindow : Window
         _settings.Save();
     }
 
-    private void OnDanmakuAreaClick(object sender, RoutedEventArgs e)
+    // ================= 推荐流来源 =================
+
+    private void OnFeedSourceClick(object sender, RoutedEventArgs e)
     {
+        if (sender is not Button b || b.CommandParameter is not string src) return;
+
+        _settings.FeedSource = src;
+        _settings.Save();
+        UpdateFeedSourceButtons();
+    }
+
+    private void UpdateFeedSourceButtons()
+    {
+        foreach (var (btn, id) in new (Button, string)[]
+                 {
+                     (SrcAuto, "auto"), (SrcModule, "module"),
+                     (SrcTab, "tab"), (SrcRelated, "related"),
+                 })
+        {
+            btn.Tag = _settings.FeedSource == id ? "active" : null;
+        }
+
+        FeedSourceHint.Text = _settings.FeedSource switch
+        {
+            "module" => "只用 module/feed：每轮 8–10 条，支持 presented_ids 去重，内容最稳；连续换一批容易撞车。",
+            "tab" => "只用 tab/feed：每轮 5–6 条，偶尔带图集。池子和 module/feed 几乎不重叠。",
+            "related" => "只用相关推荐：以当前视频为种子，最贴当前兴趣。首屏还没播过视频时会先用 module/feed 起头。",
+            _ => "自动：module/feed 与 tab/feed 交替，重复最少（推荐）。",
+        };
+    }
+
+    private void OnDanmakuAreaClick(object sender, RoutedEventArgs e)    {
         if (sender is not Button b || b.CommandParameter is not string area) return;
 
         _settings.DanmakuArea = area;

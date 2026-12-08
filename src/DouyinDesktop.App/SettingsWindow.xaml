@@ -282,6 +282,30 @@
                                    TextWrapping="Wrap" LineHeight="18"
                                    Text="按话题标签筛选推荐流。点上面的分组切换；一行写一个标签：直接写 = 只看这类，- 开头 = 屏蔽这类。" />
 
+                        <!-- 推荐流来源：三套池子实测几乎不重叠，换着用重复最少 -->
+                        <Border Background="#17171E" CornerRadius="8" Padding="18,16" Margin="0,14,0,0">
+                            <StackPanel>
+                                <TextBlock Text="推荐流来源" FontSize="13" Foreground="{StaticResource TextBrush}" />
+                                <TextBlock FontSize="11" Foreground="#5A5A66" Margin="0,6,0,0"
+                                           TextWrapping="Wrap" LineHeight="18"
+                                           Text="抖音有多个推荐接口，内容池几乎不重叠（实测 58 条 vs 24 条只有 1 条交集）。自动 = 两个交替，重复最少。" />
+
+                                <StackPanel Orientation="Horizontal" Margin="0,12,0,0">
+                                    <Button x:Name="SrcAuto" Content="自动" CommandParameter="auto"
+                                            Style="{StaticResource SegButton}" Click="OnFeedSourceClick" />
+                                    <Button x:Name="SrcModule" Content="module/feed" CommandParameter="module"
+                                            Style="{StaticResource SegButton}" Click="OnFeedSourceClick" />
+                                    <Button x:Name="SrcTab" Content="tab/feed" CommandParameter="tab"
+                                            Style="{StaticResource SegButton}" Click="OnFeedSourceClick" />
+                                    <Button x:Name="SrcRelated" Content="相关推荐" CommandParameter="related"
+                                            Style="{StaticResource SegButton}" Click="OnFeedSourceClick" />
+                                </StackPanel>
+
+                                <TextBlock x:Name="FeedSourceHint" FontSize="11" Foreground="#5A5A66"
+                                           Margin="0,10,0,0" TextWrapping="Wrap" LineHeight="18" />
+                            </StackPanel>
+                        </Border>
+
                         <Border Background="#17171E" CornerRadius="8" Padding="18,16" Margin="0,14,0,0">
                             <StackPanel>
                                 <WrapPanel x:Name="GroupTabs" Margin="0,0,0,2" />

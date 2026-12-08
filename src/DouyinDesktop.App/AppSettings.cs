@@ -62,6 +62,17 @@ public sealed class AppSettings
     public int FeedBatchSize { get; set; } = 10;
 
     /// <summary>
+    /// 推荐流用哪个接口。三套池子实测内容差异极大（module/feed 58 条与 tab/feed 24 条
+    /// 只有 1 条交集），换着用能显著降低重复感。
+    ///
+    ///   auto   = 交替使用 module/feed 与 tab/feed（默认，重复最少）
+    ///   module = 只用 module/feed（支持 presented_ids 去重，每轮 8–10 条）
+    ///   tab    = 只用 tab/feed（每轮 5–6 条，偶尔带图集）
+    ///   related= 只用相关推荐（以当前视频为种子，最贴兴趣；首屏没种子时回退 auto）
+    /// </summary>
+    public string FeedSource { get; set; } = "auto";
+
+    /// <summary>
     /// 显示弹幕。默认关——不是每个视频都有弹幕，而且渲染走的是 mpv 的字幕轨，
     /// 关着的时候行为和不支持弹幕的版本完全一样，不会有任何副作用。
     /// </summary>
