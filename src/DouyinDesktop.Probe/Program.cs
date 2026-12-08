@@ -473,6 +473,301 @@ if (args.Length > 0 && args[0] == "feedpres")
     return 0;
 }
 
+// 登录态体检：profile/self 回 0 才算真登录
+// dotnet run --project src/DouyinDesktop.Probe -- whoami
+if (args.Length > 0 && args[0] == "whoami")
+{
+    Console.OutputEncoding = System.Text.Encoding.UTF8;
+    using var c = DouyinClient.Create();
+    c.Log += m => Console.WriteLine("    " + m);
+
+    var (st, body) = await c.GetRawAsync("/aweme/v1/web/user/profile/self/", null, useWebSign: true);
+    Console.WriteLine($"HTTP {st}  {body.Length} 字节");
+    Console.WriteLine("原始 body：" + (body.Length > 500 ? body[..500] + "…" : body));
+    Console.WriteLine("Cookie 长度 = " + (c.Session?.CookieHeader.Length ?? 0) +
+                      "，含 sessionid = " + (c.Session?.CookieHeader.Contains("sessionid=") == true));
+
+    if (body.Length > 0)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            var root = doc.RootElement;
+            if (root.TryGetProperty("status_code", out var sc))
+                Console.WriteLine("status_code = " + sc);
+            if (root.TryGetProperty("user", out var u) && u.ValueKind == JsonValueKind.Object)
+            {
+                foreach (string k in new[] { "uid", "sec_uid", "nickname", "unique_id" })
+                    if (u.TryGetProperty(k, out var v))
+                        Console.WriteLine($"  {k} = {v}");
+            }
+            else
+            {
+                Console.WriteLine("没有 user 对象；顶层：" +
+                    string.Join(", ", root.EnumerateObject().Select(p => p.Name)));
+            }
+        }
+        catch (JsonException) { Console.WriteLine("非 JSON：" + body[..Math.Min(120, body.Length)]); }
+    }
+
+    string sec = await c.GetSelfSecUidAsync();
+    Console.WriteLine("GetSelfSecUidAsync = " + (sec.Length > 0 ? sec : "(空)"));
+    Console.WriteLine("IsLoggedIn = " + (c.Session?.IsLoggedIn == true));
+    return 0;
+}
+
+// 收藏夹探测：试各种参数组合，找"默认收藏夹"
+// dotnet run --project src/DouyinDesktop.Probe -- collectsprobe
+if (args.Length > 0 && args[0] == "collectsprobe")
+{
+    Console.OutputEncoding = System.Text.Encoding.UTF8;
+    using var c = DouyinClient.Create();
+    c.Log += m => Console.WriteLine("    " + m);
+
+    var combos = new (string Name, string Path, KeyValuePair<string, string>[] Args)[]
+    {
+        ("A. collects/list 默认", "/aweme/v1/web/collects/list/", new[]
+        {
+            new KeyValuePair<string, string>("count", "20"),
+            new KeyValuePair<string, string>("cursor", "0"),
+        }),
+        ("B. collects/list count=50", "/aweme/v1/web/collects/list/", new[]
+        {
+            new KeyValuePair<string, string>("count", "50"),
+            new KeyValuePair<string, string>("cursor", "0"),
+        }),
+        ("C. collects/list collects_type=0", "/aweme/v1/web/collects/list/", new[]
+        {
+            new KeyValuePair<string, string>("count", "20"),
+            new KeyValuePair<string, string>("cursor", "0"),
+            new KeyValuePair<string, string>("collects_type", "0"),
+        }),
+        ("D. collects/list type=0", "/aweme/v1/web/collects/list/", new[]
+        {
+            new KeyValuePair<string, string>("count", "20"),
+            new KeyValuePair<string, string>("cursor", "0"),
+            new KeyValuePair<string, string>("type", "0"),
+        }),
+        ("E. video/list collects_id=0", "/aweme/v1/web/collects/video/list/", new[]
+        {
+            new KeyValuePair<string, string>("collects_id", "0"),
+            new KeyValuePair<string, string>("count", "10"),
+            new KeyValuePair<string, string>("cursor", "0"),
+        }),
+        ("F. video/list 不传 collects_id", "/aweme/v1/web/collects/video/list/", new[]
+        {
+            new KeyValuePair<string, string>("count", "10"),
+            new KeyValuePair<string, string>("cursor", "0"),
+        }),
+        ("G. video/list collects_id 空串", "/aweme/v1/web/collects/video/list/", new[]
+        {
+            new KeyValuePair<string, string>("collects_id", ""),
+            new KeyValuePair<string, string>("count", "10"),
+            new KeyValuePair<string, string>("cursor", "0"),
+        }),
+        ("H. listcollection", "/aweme/v1/web/aweme/listcollection/", new[]
+        {
+            new KeyValuePair<string, string>("count", "10"),
+            new KeyValuePair<string, string>("cursor", "0"),
+        }),
+    };
+
+    foreach (var (name, path, ps) in combos)
+    {
+        try
+        {
+            var (st, body) = await c.GetRawAsync(path, ps, useWebSign: true);
+            string info = "";
+
+            if (body.Length > 0 && body.TrimStart()[0] == '{')
+            {
+                try
+                {
+                    using var doc = JsonDocument.Parse(body);
+                    var root = doc.RootElement;
+
+                    if (root.TryGetProperty("status_code", out var sc))
+                        info += $"code={sc} ";
+
+                    if (root.TryGetProperty("collects_list", out var cl) &&
+                        cl.ValueKind == JsonValueKind.Array)
+                    {
+                        var names = cl.EnumerateArray()
+                            .Select(g => g.TryGetProperty("collects_name", out var n) ? n.ToString() : "?")
+                            .ToList();
+                        info += $"夹子 {cl.GetArrayLength()} 个 [{string.Join("、", names)}] ";
+                    }
+
+                    if (root.TryGetProperty("aweme_list", out var al))
+                        info += $"aweme_list={(al.ValueKind == JsonValueKind.Null ? "null" : al.GetArrayLength() + " 条")} ";
+                }
+                catch (JsonException) { }
+            }
+
+            Console.WriteLine($"{name}\n   HTTP {st}  {body.Length} 字节  {info}");
+            if (body.Length < 400 && body.Length > 0) Console.WriteLine("   " + body);
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"{name}\n   异常：{ex.Message}");
+        }
+
+        await Task.Delay(1200);
+    }
+    return 0;
+}
+
+// 喜欢列表：拉多页，看总条数 / 重复 / has_more
+// dotnet run --project src/DouyinDesktop.Probe -- likespage
+if (args.Length > 0 && args[0] == "likespage")
+{
+    Console.OutputEncoding = System.Text.Encoding.UTF8;
+    using var c = DouyinClient.Create();
+    c.Log += m => Console.WriteLine("    " + m);
+
+    string sec = await c.GetSelfSecUidAsync();
+    Console.WriteLine("sec_uid = " + (sec.Length > 0 ? sec : "(空)"));
+
+    var all = new HashSet<string>(StringComparer.Ordinal);
+    string cursor = "0";
+    int pages = 0, total = 0;
+    for (int i = 0; i < 20; i++)
+    {
+        var p = await c.GetLikedAsync(sec, cursor, 20);
+        if (!p.Success) { Console.WriteLine($"  第 {i + 1} 页失败：{p.Message}"); break; }
+
+        int dup = 0;
+        foreach (var a in p.Items) if (!all.Add(a.Id)) dup++;
+
+        total += p.Items.Count;
+        pages++;
+        Console.WriteLine($"  第 {i + 1} 页：{p.Items.Count} 条（页内重复 {dup}）hasMore={p.HasMore} " +
+                          $"cursor={p.NextCursor} 累计唯一 {all.Count}");
+
+        cursor = p.NextCursor;
+        if (!p.HasMore || p.Items.Count == 0) break;
+        await Task.Delay(900);
+    }
+    Console.WriteLine($"共 {pages} 页、返回 {total} 条、唯一 {all.Count} 条");
+    return 0;
+}
+
+// 收藏夹列表：dump 每个夹子的全部字段，找"默认收藏夹"的标识
+// dotnet run --project src/DouyinDesktop.Probe -- collects
+if (args.Length > 0 && args[0] == "collects")
+{
+    Console.OutputEncoding = System.Text.Encoding.UTF8;
+    using var c = DouyinClient.Create();
+    c.Log += m => Console.WriteLine("    " + m);
+
+    var (st, body) = await c.GetRawAsync("/aweme/v1/web/collects/list/", new[]
+    {
+        new KeyValuePair<string, string>("count", "30"),
+        new KeyValuePair<string, string>("cursor", "0"),
+    }, useWebSign: true);
+
+    Console.WriteLine($"HTTP {st}  {body.Length} 字节");
+    if (body.Length == 0) return 0;
+
+    if (body.Length < 3000) Console.WriteLine("原始 body：" + body);
+
+    using var doc = JsonDocument.Parse(body);
+    Console.WriteLine("顶层字段：" + string.Join(", ", doc.RootElement.EnumerateObject().Select(p => p.Name)));
+    foreach (string k in new[] { "total_number", "has_more", "cursor", "status_code" })
+        if (doc.RootElement.TryGetProperty(k, out var v))
+            Console.WriteLine($"  {k} = {v}");
+
+    if (doc.RootElement.TryGetProperty("collects_list", out var list) &&
+        list.ValueKind == JsonValueKind.Array)
+    {
+        int n = 0;
+        foreach (var g in list.EnumerateArray())
+        {
+            n++;
+            Console.WriteLine($"--- 夹子 [{n}] ---");
+            foreach (var p in g.EnumerateObject())
+            {
+                string v = p.Value.ValueKind switch
+                {
+                    JsonValueKind.String => p.Value.GetString() ?? "",
+                    JsonValueKind.Object => "<object>",
+                    JsonValueKind.Array => "<array>",
+                    _ => p.Value.ToString(),
+                };
+                if (v.Length > 90) v = v[..90] + "…";
+                Console.WriteLine($"    {p.Name} = {v}");
+            }
+        }
+        Console.WriteLine($"共 {n} 个夹子");
+    }
+    return 0;
+}
+
+// 推荐流重复率：module/feed 带 presented 连拉，对比 tab/feed 与 related
+// dotnet run --project src/DouyinDesktop.Probe -- feedrep
+if (args.Length > 0 && args[0] == "feedrep")
+{
+    Console.OutputEncoding = System.Text.Encoding.UTF8;
+    using var c = DouyinClient.Create();
+    c.Log += m => Console.WriteLine("    " + m);
+
+    Console.WriteLine("=== A. module/feed 连续 6 轮（带 presented_ids）===");
+    var seen = new HashSet<string>(StringComparer.Ordinal);
+    int totalA = 0, freshA = 0;
+    for (int i = 1; i <= 6; i++)
+    {
+        var r = await c.GetFeedAsync(10, seen);
+        if (!r.Success) { Console.WriteLine($"  {i}: 失败 {r.Message}"); await Task.Delay(1600); continue; }
+
+        int dup = r.Items.Count(x => seen.Contains(x.Id));
+        totalA += r.Items.Count;
+        freshA += r.Items.Count - dup;
+        foreach (var a in r.Items) seen.Add(a.Id);
+        Console.WriteLine($"  {i}: {r.Items.Count} 条，重复 {dup}，累计唯一 {seen.Count}");
+        await Task.Delay(1600);
+    }
+    Console.WriteLine($"  合计 {totalA} 条，新增 {freshA}，重复率 " +
+                      $"{(totalA == 0 ? 0 : (totalA - freshA) * 100.0 / totalA):0.#}%");
+
+    Console.WriteLine("\n=== B. tab/feed 连续 4 轮（refresh_index 递增，不带 presented）===");
+    var seenB = new HashSet<string>(StringComparer.Ordinal);
+    int totalB = 0;
+    for (int i = 1; i <= 4; i++)
+    {
+        var r = await c.GetFeedScrollAsync(10, i + 1, "tab/feed");
+        if (!r.Success) { Console.WriteLine($"  {i}: 失败 {r.Message}"); await Task.Delay(1600); continue; }
+
+        int dup = r.Items.Count(x => seenB.Contains(x.Id));
+        totalB += r.Items.Count;
+        foreach (var a in r.Items) seenB.Add(a.Id);
+        Console.WriteLine($"  {i}: {r.Items.Count} 条，重复 {dup}，累计唯一 {seenB.Count}");
+        await Task.Delay(1600);
+    }
+    Console.WriteLine($"  合计 {totalB} 条，唯一 {seenB.Count}，重复率 " +
+                      $"{(totalB == 0 ? 0 : (totalB - seenB.Count) * 100.0 / totalB):0.#}%");
+
+    // 交叉重复：两个接口之间有多少交集
+    int cross = seen.Count(x => seenB.Contains(x));
+    Console.WriteLine($"\n  module/feed 与 tab/feed 交集 {cross} 条 " +
+                      $"（{seen.Count} vs {seenB.Count}）");
+
+    Console.WriteLine("\n=== C. related 相关推荐（以 seed 视频为种子）===");
+    string seed = seen.FirstOrDefault() ?? "";
+    if (seed.Length > 0)
+    {
+        var rel = await c.GetRelatedAsync(seed, 20);
+        Console.WriteLine($"  seed={seed} → {(rel.Success ? rel.Items.Count + " 条" : "失败 " + rel.Message)}");
+        if (rel.Success)
+        {
+            int dupA = rel.Items.Count(x => seen.Contains(x.Id));
+            Console.WriteLine($"  与 module/feed 重复 {dupA} / {rel.Items.Count}");
+            foreach (var a in rel.Items.Take(8))
+                Console.WriteLine($"    · {a.AuthorName}  {a.Desc}");
+        }
+    }
+    return 0;
+}
+
 // 精确复刻浏览器搜索请求：dotnet run --project src/DouyinDesktop.Probe -- search2 美女
 //
 // 参数表来自用户从 Edge F12 复制的真实 cURL。关键三点：

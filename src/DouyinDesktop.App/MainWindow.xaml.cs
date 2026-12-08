@@ -67,6 +67,70 @@ public partial class MainWindow : Window
     private int _refreshIndex = 2;
 
     /// <summary>
+    /// 看过的作品 id，**跨「换一批」和重启都保留**（`data/watched.json`，上限 800）。
+    ///
+    /// 为什么不能只靠 <see cref="FeedContext.Presented"/>：按 R 换一批会清空它，
+    /// 于是 presented_ids 变成空串，服务端按"新用户"给一批默认推荐——
+    /// 和刚才看的几乎一样，用户看到的就是"刷新后全是重复"。
+    /// 这份名单请求时取最近 150 个带给服务端。
+    /// </summary>
+    private readonly List<string> _watched = new();
+    private readonly HashSet<string> _watchedSet = new(StringComparer.Ordinal);
+    private bool _watchedDirty;
+
+    private static string WatchedFile => Path.Combine(DouyinPaths.DataDirectory, "watched.json");
+
+    private void LoadWatched()
+    {
+        try
+        {
+            if (!File.Exists(WatchedFile)) return;
+            var list = System.Text.Json.JsonSerializer.Deserialize<List<string>>(
+                File.ReadAllText(WatchedFile));
+            if (list is null) return;
+
+            foreach (string id in list)
+                if (!string.IsNullOrEmpty(id) && _watchedSet.Add(id)) _watched.Add(id);
+
+            AppLog.Write($"[推荐] 载入 {_watched.Count} 个看过的 id");
+        }
+        catch (Exception ex)
+        {
+            AppLog.Write("载入看过列表失败：" + ex.Message);
+        }
+    }
+
+    private void MarkWatched(Aweme a)
+    {
+        if (string.IsNullOrEmpty(a.Id) || !_watchedSet.Add(a.Id)) return;
+
+        _watched.Add(a.Id);
+        _watchedDirty = true;
+
+        // 超过 800 就丢最旧的 200 个：URL 只带最近 150 个，
+        // 再老的对去重没帮助，留着只会让文件变大
+        if (_watched.Count <= 800) return;
+        foreach (string old in _watched.Take(200)) _watchedSet.Remove(old);
+        _watched.RemoveRange(0, 200);
+    }
+
+    private void SaveWatched()
+    {
+        if (!_watchedDirty) return;
+        try
+        {
+            Directory.CreateDirectory(DouyinPaths.DataDirectory);
+            File.WriteAllText(WatchedFile,
+                System.Text.Json.JsonSerializer.Serialize(_watched));
+            _watchedDirty = false;
+        }
+        catch (Exception ex)
+        {
+            AppLog.Write("保存看过列表失败：" + ex.Message);
+        }
+    }
+
+    /// <summary>
     /// 当前在哪个流。**互斥，用一个枚举管住**——以前是 _followMode / _authorMode
     /// 两个 bool，加"喜欢/收藏"就会变成四个 bool 互相打架（漏设一个就串流）。
     /// 下面几个属性是对外接口，现有赋值代码不用改。
@@ -197,6 +261,8 @@ public partial class MainWindow : Window
         InitializeComponent();
         _feed = _recommendFeed;
         CommentList.ItemsSource = _commentVms;
+        LoadWatched();
+        Closed += (_, _) => SaveWatched();
 
         // 评论区的滚动条会被 ScrollViewer 的布局反复重置成系统宽度（实测 16.8px），
         // 设一次不够——2.5 秒后又被改回去。这里每次布局后纠正一遍。
@@ -1037,14 +1103,46 @@ public partial class MainWindow : Window
                 // 过滤全空时要能说清"扫到了什么"，否则用户只会看到"没剩下内容"
                 var tagHits = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
 
+                // 把一批内容并进列表，返回新增条数。
+                // 本地去重靠 _presented（当前流的），跨"换一批"/重启的去重靠 _watched（请求时带给服务端）。
+                int Absorb(IReadOnlyList<Aweme> batch)
+                {
+                    var keptBatch = rule.IsEmpty ? batch : batch.Where(rule.Allows).ToList();
+                    _filteredCount += batch.Count - keptBatch.Count;
+
+                    int beforeCount = _items.Count;
+                    foreach (var a in keptBatch)
+                    {
+                        MarkWatched(a);
+                        if (!_presented.Add(a.Id)) continue;
+                        _items.Add(a);
+                        seen.Add(a.Id);
+                    }
+                    return _items.Count - beforeCount;
+                }
+
                 for (int round = 0; round < MaxRounds && added < target; round++)
                 {
-                    // **只用 module/feed**（2026-10-25 改）。
+                    // 两个接口交替用。
                     //
-                    // 以前和 tab/feed 交替：但 tab/feed 不传 presented_ids，
-                    // 每次返回的内容重复率极高（实测 6 轮 13 秒只新增 1–2 条），
-                    // 而且每轮只有 1–6 条。module/feed 支持去重、每轮 8–10 条、内容也更多样。
-                    var result = await _client.GetFeedAsync(_settings.FeedBatchSize, seen);
+                    // module/feed 支持 presented_ids，去重最准；
+                    // tab/feed 是完全不同的池子——2026-12-08 实测：
+                    // module/feed 58 条 vs tab/feed 24 条，**交集只有 1 条**。
+                    // 只用 module/feed 时服务端推荐位有限，反复"换一批"容易拿到同一批，
+                    // 表现就是"刷新后全是重复"。
+                    FeedResult result;
+                    if (round % 2 == 1)
+                    {
+                        result = await _client.GetFeedScrollAsync(
+                            _settings.FeedBatchSize, _refreshIndex++, "tab/feed");
+                    }
+                    else
+                    {
+                        // 注意传的是 _watched（跨换一批/重启保留），不是 _presented。
+                        // 传 _presented 的话，按 R 换一批清空它 = presented_ids 变空，
+                        // 服务端按新用户给默认推荐，和刚才看的几乎一样。
+                        result = await _client.GetFeedAsync(_settings.FeedBatchSize, _watched);
+                    }
                     rounds++;
 
                     if (!result.Success)
@@ -1060,19 +1158,8 @@ public partial class MainWindow : Window
                         foreach (string t in a.Hashtags)
                             tagHits[t] = tagHits.GetValueOrDefault(t) + 1;
 
-                    var kept = rule.IsEmpty
-                        ? (IReadOnlyList<Aweme>)result.Items
-                        : result.Items.Where(rule.Allows).ToList();
-
-                    int before = _items.Count;
-                    foreach (var a in kept)
-                    {
-                        if (!_presented.Add(a.Id)) continue;
-                        _items.Add(a);
-                        seen.Add(a.Id);
-                    }
-                    added += _items.Count - before;
-                    _filteredCount += result.Items.Count - kept.Count;
+                    int gained = Absorb(result.Items);
+                    added += gained;
 
                     // 第一轮只要有内容就先播上，后面的轮次在后台继续补。
                     //
@@ -1083,6 +1170,24 @@ public partial class MainWindow : Window
                     {
                         started = true;
                         await PlayIndexAsync(0);
+                    }
+
+                    // 这一轮一条都没新增 → 换 related 捞一批相关的。
+                    // 以当前这条为种子，每次换种子就是新池子（实测 10 条 0 重复），
+                    // 而且比推荐流更贴当前兴趣——看得下去的视频，它的相关推荐大概率也看得下去。
+                    if (gained == 0 && _items.Count > 0)
+                    {
+                        int seedIdx = Math.Clamp(_index < 0 ? 0 : _index, 0, _items.Count - 1);
+                        var rel = await _client.GetRelatedAsync(
+                            _items[seedIdx].Id, _settings.FeedBatchSize);
+
+                        if (rel.Success)
+                        {
+                            elapsed += rel.ElapsedMs;
+                            scanned += rel.Items.Count;
+                            added += Absorb(rel.Items);
+                            AppLog.Write($"[推荐] module/tab 全重复，related 补 {rel.Items.Count} 条");
+                        }
                     }
 
                     if (result.Items.Count == 0) break;   // 服务端没有更多了
@@ -1154,6 +1259,11 @@ public partial class MainWindow : Window
         finally
         {
             _feedLoading = false;
+
+            // 看过列表在这里落盘，而不是只在关闭窗口时存——
+            // 任务管理器结束进程 / 强杀不会触发 Closed，那一批 id 就白记了。
+            // 一次加载才写一次（约 20KB），不影响性能。
+            SaveWatched();
         }
     }
 
@@ -1471,6 +1581,27 @@ public partial class MainWindow : Window
         SyncProfileSelection();
     }
 
+    /// <summary>
+    /// 封面墙滚到底自动补一页。
+    ///
+    /// 喜欢/收藏原来只在**第一次**进页面时拉一页（约 20 条），之后无论怎么翻都不再增长——
+    /// 用户看到的就是"只有这些，缺了一大截"。实测喜欢列表能翻到 20 页 343 条，
+    /// 所以这里按需补货：滚到距底部 240px 就拉下一页，翻到底再拉。
+    /// </summary>
+    private async void OnProfileListScroll(object sender, ScrollChangedEventArgs e)
+    {
+        // 只有喜欢/收藏走这套；作者主页是另一条分页路径（aweme/post），别混进来
+        if (!_likesMode && !_collectMode) return;
+        if (_feedLoading || !_feed.HasMore) return;
+        if (e.ExtentHeight <= 0) return;
+
+        // 没滚到底就别请求（ScrollChanged 触发得非常频繁）
+        if (e.VerticalOffset + e.ViewportHeight < e.ExtentHeight - 240) return;
+
+        AppLog.Write($"[封面墙] 滚到底，补一页（现有 {_items.Count} 条）");
+        await LoadFeedAsync(reset: false);
+    }
+
     // ================= 弹幕 =================
 
     /// <summary>
@@ -1690,6 +1821,10 @@ public partial class MainWindow : Window
         if (index < 0 || index >= _items.Count) return;
 
         var item = _items[index];
+
+        // 真正播了才算"看过"。放这里而不是只在加载时记：
+        // 启动恢复现场时不会走 LoadFeedAsync，只在加载处记会漏掉整段恢复的内容。
+        MarkWatched(item);
 
         // 图集作品没有视频流，走图片展示
         if (item.IsImagePost)
@@ -1923,6 +2058,10 @@ public partial class MainWindow : Window
     /// </summary>
     private void SaveSessionIfNeeded()
     {
+        // 看过列表跟现场一起落盘：这里本来就有 2 秒节流，
+        // 借它写一次，省得强杀进程时丢掉这一批 id（Closed 不会触发）。
+        SaveWatched();
+
         // 只有推荐流值得恢复：关注/作者/喜欢/收藏都是临时的，下次也没法原样恢复
         if (_kind != FeedKind.Recommend) return;
         if (_index < 0 || _items.Count == 0) return;
@@ -3112,6 +3251,18 @@ public partial class MainWindow : Window
                     break;
 
                 case "refresh":
+                    // 喜欢/收藏页按 R = 重新拉第一页。
+                    // 刚点过赞/收藏的新内容只有重新拉才会出现，
+                    // 否则一直是进页面那天的快照——这也是"看起来少了一部分"的来源之一。
+                    if (_likesMode || _collectMode)
+                    {
+                        string wallLabel = _likesMode ? "喜欢" : "收藏";
+                        SetStatus($"刷新{wallLabel}…");
+                        await LoadFeedAsync(reset: true);
+                        if (_items.Count > 0) ShowMineWall(wallLabel, _items);
+                        break;
+                    }
+
                     _authorMode = false;
                     _followMode = false;
                     _feed = _recommendFeed;

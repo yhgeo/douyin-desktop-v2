@@ -457,6 +457,7 @@
                                  Background="Transparent" Padding="0"
                                  ScrollViewer.HorizontalScrollBarVisibility="Disabled"
                                  ScrollViewer.VerticalScrollBarVisibility="Auto"
+                                 ScrollViewer.ScrollChanged="OnProfileListScroll"
                                  SelectionChanged="OnProfileSelectionChanged">
                             <ListBox.ItemsPanel>
                                 <ItemsPanelTemplate>

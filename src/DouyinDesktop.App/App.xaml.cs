@@ -1,5 +1,7 @@
+using System.IO;
 using System.Windows;
 using System.Windows.Threading;
+using DouyinDesktop.Core;
 
 namespace DouyinDesktop.App;
 
@@ -24,6 +26,23 @@ public partial class App : Application
         };
 
         base.OnStartup(e);
+
+        // --dump-cookies：把内置浏览器当前的 douyin.com Cookie 写到 data\cookies-current.txt
+        // 用途：探针 / 排查时同步登录态——session.json 里的快照可能比浏览器旧
+        if (e.Args.Contains("--dump-cookies"))
+        {
+            ShutdownMode = ShutdownMode.OnExplicitShutdown;
+            RunDumpCookies();
+            return;
+        }
+
+        // --capture-collect：打开收藏页抓全部请求（找"默认收藏夹"到底走哪条接口）
+        if (e.Args.Contains("--capture-collect"))
+        {
+            ShutdownMode = ShutdownMode.OnExplicitShutdown;
+            RunCaptureCollect();
+            return;
+        }
 
         // --capture-headers：只在屏幕外跑一次"抓 secsdk 头"，抓完退出。
         // 用来验证点赞所需的 x-tt-session-dtrait 能不能拿到，不启动主界面。
@@ -66,6 +85,51 @@ public partial class App : Application
 
         MainWindow = win;
         win.Show();
+    }
+
+    /// <summary>把内置浏览器当前的 Cookie 存成文本，供探针 / 排查使用。</summary>
+    private async void RunDumpCookies()
+    {
+        try
+        {
+            string? cookies = await WebCookieSync.ReadAsync();
+            if (string.IsNullOrEmpty(cookies))
+            {
+                AppLog.Write("dump-cookies：没读到 Cookie");
+            }
+            else
+            {
+                string path = Path.Combine(DouyinPaths.DataDirectory, "cookies-current.txt");
+                File.WriteAllText(path, cookies);
+                AppLog.Write($"dump-cookies：{cookies.Length} 字节 → {path}，" +
+                             $"含 sessionid={cookies.Contains("sessionid=")}");
+            }
+        }
+        catch (Exception ex)
+        {
+            AppLog.Write("dump-cookies 失败：" + ex);
+        }
+        finally
+        {
+            Shutdown();
+        }
+    }
+
+    /// <summary>打开收藏页，抓浏览器发出的全部 aweme/v1/web 请求。</summary>
+    private async void RunCaptureCollect()
+    {
+        try
+        {
+            AppLog.Write("[抓收藏] 开始");
+            bool ok = await CollectCapture.CaptureAsync();
+            AppLog.Write(ok ? "[抓收藏] 完成" : "[抓收藏] 失败");
+            Shutdown(ok ? 0 : 1);
+        }
+        catch (Exception ex)
+        {
+            AppLog.Write("[抓收藏] 异常：" + ex);
+            Shutdown(1);
+        }
     }
 
     /// <summary>屏幕外打开自己的主页，抓喜欢接口 + 自己的 sec_uid。</summary>

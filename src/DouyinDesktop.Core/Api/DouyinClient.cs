@@ -154,10 +154,12 @@ public sealed class DouyinClient : IDisposable
     {
         var session = await EnsureSessionAsync(ct: ct);
 
-        // 只带最近 50 个：全带上会让 URL 越来越长，几千字符容易被服务端拒
+        // 带最近 150 个。原来只带 50 个：刷过几百条之后，服务端不知道前面那些都看过了，
+        // 于是反复推同一批热门——用户看到的就是"刷新后全是重复"。
+        // 150 个 id 约 3000 字符，还在服务端能接受的长度内（再长容易被拒）。
         string presented = presentedIds is null
             ? ""
-            : string.Join(",", presentedIds.TakeLast(50));
+            : string.Join(",", presentedIds.TakeLast(150));
         var result = await FetchFeedOnceAsync(session, count, presented, ct);
         if (result.Success) return result;
 
@@ -529,6 +531,110 @@ public sealed class DouyinClient : IDisposable
             }
 
             Log?.Invoke($"scroll 流 {items.Count} 条 / {sw.ElapsedMilliseconds}ms");
+            return new FeedResult(items, true, "", sw.ElapsedMilliseconds);
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
+        {
+            sw.Stop();
+            return FeedResult.Fail(ex.Message, sw.ElapsedMilliseconds);
+        }
+    }
+
+    // ================= 相关推荐 =================
+
+    /// <summary>
+    /// 相关推荐：以一条作品为种子，拿"和它相似"的一批。
+    ///
+    /// 存在的意义是**换池子**：module/feed 反复拉同一批（服务端推荐位有限），
+    /// 而 related 以当前视频为种子，每次换种子就是新的一批，
+    /// 而且天然贴当前兴趣——用户看得下去的视频，它的相关推荐大概率也看得下去。
+    /// </summary>
+    public async Task<FeedResult> GetRelatedAsync(
+        string awemeId, int count = 20, CancellationToken ct = default)
+    {
+        if (string.IsNullOrEmpty(awemeId)) return FeedResult.Fail("没有种子作品 id");
+
+        var session = await EnsureSessionAsync(ct: ct);
+        string bv = _profile.BrowserVersion;
+
+        var ps = new List<KeyValuePair<string, string>>
+        {
+            new("device_platform", "webapp"),
+            new("aid", "6383"),
+            new("channel", "channel_pc_web"),
+            new("aweme_id", awemeId),
+            new("filterGids", ""),
+            new("count", count.ToString()),
+            new("refresh_index", "1"),
+            new("refer_id", ""),
+            new("refer_type", "10"),
+            new("awemePcRecRawData", "{\"is_client\":false}"),
+            new("Seo-Flag", "0"),
+            new("pc_client_type", "1"),
+            new("update_version_code", "170400"),
+            new("version_code", "170400"),
+            new("version_name", "17.4.0"),
+            new("cookie_enabled", "true"),
+            new("screen_width", _profile.ScreenWidth.ToString()),
+            new("screen_height", _profile.ScreenHeight.ToString()),
+            new("browser_language", "zh-CN"),
+            new("browser_platform", "Win32"),
+            new("browser_name", "Chrome"),
+            new("browser_version", bv),
+            new("browser_online", "true"),
+            new("engine_name", "Blink"),
+            new("engine_version", bv),
+            new("os_name", "Windows"),
+            new("os_version", "10"),
+            new("cpu_core_num", _profile.CpuCores.ToString()),
+            new("device_memory", _profile.DeviceMemory.ToString()),
+            new("platform", "PC"),
+            new("webid", _profile.EffectiveWebId),
+            new("msToken", session.MsToken),
+        };
+
+        string query = UrlCodec.ToQuery(ps);
+        string abogus = _signer.SignQuery(query, "", "www.douyin.com");
+        query += $"&a_bogus={UrlCodec.Quote(abogus)}" +
+                 $"&verifyFp={session.EffectiveSvWebId}&fp={session.EffectiveSvWebId}";
+
+        string url = "https://www.douyin.com/aweme/v1/web/aweme/related/?" + query;
+
+        using var req = new HttpRequestMessage(HttpMethod.Get, url);
+        AddBrowserHeaders(req, session);
+
+        var sw = Stopwatch.StartNew();
+        try
+        {
+            using var resp = await _http.SendAsync(req, ct);
+            string body = await resp.Content.ReadAsStringAsync(ct);
+            sw.Stop();
+            PickUpTokens(resp, session);
+
+            if (!resp.IsSuccessStatusCode)
+                return FeedResult.Fail($"HTTP {(int)resp.StatusCode}，{body.Length} 字节", sw.ElapsedMilliseconds);
+
+            // 这条接口的 aweme_list 里可能是 {aweme:...} 包装，也可能直接是作品对象；
+            // data[].aweme_info 是搜索那套。三种都试一遍。
+            var items = ParseAwemeList(body);
+            if (items.Count == 0) items = ParseFeed(body);
+            if (items.Count == 0) items = ParseSearchStyle(body);
+
+            if (items.Count == 0)
+            {
+                string shape;
+                try
+                {
+                    using var probe = JsonDocument.Parse(body);
+                    shape = string.Join(",", probe.RootElement.EnumerateObject().Select(x => x.Name));
+                }
+                catch (JsonException) { shape = body.Length > 200 ? body[..200] : body; }
+
+                return FeedResult.Fail($"相关推荐没有内容（{body.Length} 字节，顶层 {shape}）",
+                    sw.ElapsedMilliseconds);
+            }
+
+            Log?.Invoke($"相关推荐 {items.Count} 条 / {sw.ElapsedMilliseconds}ms");
             return new FeedResult(items, true, "", sw.ElapsedMilliseconds);
         }
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
@@ -1363,6 +1469,45 @@ public sealed class DouyinClient : IDisposable
     }
 
     /// <summary>
+    /// `data[].aweme_info` 那套结构（搜索、相关推荐）。
+    /// `aweme_list` 在这些接口里是 null，数据全在 data 里，还混着用户卡片 / 直播 / 话题。
+    /// </summary>
+    private static List<Aweme> ParseSearchStyle(string json)
+    {
+        var list = new List<Aweme>();
+        if (string.IsNullOrWhiteSpace(json) || json.TrimStart()[0] != '{') return list;
+
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            CollectAwemeInfo(doc.RootElement, list);
+        }
+        catch (JsonException) { }
+
+        return list;
+    }
+
+    /// <summary>从已解析的根节点里挑出 data[].aweme_info。单条坏数据不能带走整页。</summary>
+    private static void CollectAwemeInfo(JsonElement root, List<Aweme> list)
+    {
+        if (!root.TryGetProperty("data", out var arr) || arr.ValueKind != JsonValueKind.Array) return;
+
+        foreach (var node in arr.EnumerateArray())
+        {
+            if (node.ValueKind != JsonValueKind.Object) continue;
+            if (!node.TryGetProperty("aweme_info", out var ai)) continue;
+            if (ai.ValueKind != JsonValueKind.Object) continue;
+
+            try
+            {
+                var a = ai.Deserialize<Aweme>(JsonOptions);
+                if (a is not null && !string.IsNullOrEmpty(a.Id)) list.Add(a);
+            }
+            catch (JsonException) { }
+        }
+    }
+
+    /// <summary>
     /// 作品详情。需要 webSign 签名，返回单条作品的完整结构。
     ///
     /// 注意：**PC 端接口没有 IP 属地**。曾经以为详情接口会给，实测（把 109KB
@@ -1984,23 +2129,7 @@ public sealed class DouyinClient : IDisposable
             }
 
             var list = new List<Aweme>();
-            if (root.TryGetProperty("data", out var arr) && arr.ValueKind == JsonValueKind.Array)
-            {
-                foreach (var node in arr.EnumerateArray())
-                {
-                    if (node.ValueKind != JsonValueKind.Object) continue;
-                    if (!node.TryGetProperty("aweme_info", out var ai)) continue;
-                    if (ai.ValueKind != JsonValueKind.Object) continue;
-
-                    // 单条坏数据不能带走整页（is_commerce / null 字段都踩过）
-                    try
-                    {
-                        var a = ai.Deserialize<Aweme>();
-                        if (a is not null && !string.IsNullOrEmpty(a.Id)) list.Add(a);
-                    }
-                    catch (JsonException) { }
-                }
-            }
+            CollectAwemeInfo(root, list);
 
             bool hasMore = root.TryGetProperty("has_more", out var hm) &&
                            hm.ValueKind == JsonValueKind.Number && hm.GetInt32() == 1;
