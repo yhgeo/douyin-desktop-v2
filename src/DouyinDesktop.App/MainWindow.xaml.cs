@@ -976,14 +976,19 @@ public partial class MainWindow : Window
             }
             else if (_likesMode || _collectMode)
             {
-                // 喜欢/收藏都是"我自己"的数据，游客态拿不到
-                if (_client.Session?.IsLoggedIn != true)
+                // 喜欢/收藏都是"我自己"的数据，游客态拿不到；
+                // 服务端已判定失效时也别再发（profile/self 拿不到 sec_uid，结果只会是空列表）
+                if (_client.Session?.IsLoggedIn != true || LoginHealth.Current == LoginHealth.State.Expired)
                 {
+                    string label = _likesMode ? "喜欢" : "收藏";
+                    bool hadCookie = _client.Session?.IsLoggedIn == true;
                     _likesMode = false;
                     _collectMode = false;
                     _feed = _recommendFeed;
                     UpdateModeLabel();
-                    SetStatus($"{(_likesMode ? "喜欢" : "收藏")}需要先登录：设置 → 账号 → 扫码登录");
+                    SetStatus(hadCookie
+                        ? "登录已失效：设置 → 账号 → 扫码重新登录"
+                        : $"{label}需要先登录：设置 → 账号 → 扫码登录");
                     return;
                 }
 
@@ -1024,15 +1029,20 @@ public partial class MainWindow : Window
             else if (_followMode)
             {
                 // 关注流走 follow/feed，结构是 {cursor, data:[...]}，
-                // 而且**必须登录**（游客态 data 是空的）
-                if (_client.Session?.IsLoggedIn != true)
+                // 而且**必须登录**（游客态 data 是空的）。
+                // 注意：凭据失效时这条接口有时仍会返回内容（宽松兜底），
+                // 所以失效时也统一拦下，避免"关注页还有视频、喜欢/收藏却空了"的割裂感。
+                if (_client.Session?.IsLoggedIn != true || LoginHealth.Current == LoginHealth.State.Expired)
                 {
+                    bool hadCookie = _client.Session?.IsLoggedIn == true;
                     // 状态要一起回退：只把 _followMode 置 false 的话，
                     // _feed 还指着关注流、标签还写着「关注」，后续切换会错乱。
                     _followMode = false;
                     _feed = _recommendFeed;
                     UpdateModeLabel();
-                    SetStatus("关注页需要先登录：设置 → 账号 → 扫码登录");
+                    SetStatus(hadCookie
+                        ? "登录已失效：设置 → 账号 → 扫码重新登录"
+                        : "关注页需要先登录：设置 → 账号 → 扫码登录");
                     return;
                 }
 
@@ -1557,12 +1567,9 @@ public partial class MainWindow : Window
             return;
         }
 
-        // 先判断登录：这三个都是"我"的数据，游客态没意义
-        if (_client.Session?.IsLoggedIn != true)
-        {
-            SetStatus("需要先登录：设置 → 账号 → 扫码登录");
-            return;
-        }
+        // 先判断登录：这三个都是"我"的数据，游客态没意义；
+        // 服务端已经判定失效时同样拦下（三种入口行为一致）
+        if (!EnsureLoginUsable()) return;
 
         _kind = kind;
 
@@ -3093,7 +3100,8 @@ public partial class MainWindow : Window
         FollowBtn.Foreground = followed
             ? new SolidColorBrush(Color.FromRgb(0x8C, 0x8C, 0x99))
             : Brushes.White;
-        FollowBtn.ToolTip = followed ? "点击取消关注（C）" : "点击关注这个作者（C）";
+        FollowBtn.ToolTip = (followed ? "点击取消关注（C）" : "点击关注这个作者（C）")
+                           + " · 接口核对中，暂不发送请求";
     }
 
     // 注意：方法名不能叫 OnFollowClick —— 标题栏「关注」导航按钮已经用了这个名字。
@@ -3107,9 +3115,17 @@ public partial class MainWindow : Window
         string secUid = item.Author?.SecUid ?? "";
         if (secUid.Length == 0) return;
 
-        if (_client.Session?.IsLoggedIn != true)
+        if (!EnsureLoginUsable()) return;
+
+        // ⚠️ 2026-12-20：暂时不要再发请求。
+        // 实测（当天日志）：登录成功后点「关注」，服务端回 HTTP 403，紧接着
+        // 之后的请求就变成「用户未登录」——这个请求把账号登录态弄失效了。
+        // 在 `--capture-follow` 拿到浏览器真实请求格式之前，这里只提示、不发送，
+        // 避免用户一点就掉登录。
+        const bool FollowApiReady = false;
+        if (!FollowApiReady)
         {
-            SetStatus("关注需要先登录：设置 → 账号 → 扫码登录");
+            SetStatus("关注功能正在核对请求格式，暂不可用（需先用 --capture-follow 抓包）");
             return;
         }
 
@@ -3131,6 +3147,32 @@ public partial class MainWindow : Window
         {
             SetStatus($"{(target ? "关注" : "取关")}失败（{code}）");
         }
+    }
+
+    /// <summary>
+    /// 统一的"登录能不能用"检查。三个层级：
+    ///   - 没有 Cookie           → 提示去登录
+    ///   - 服务端已经判定失效（Expired）→ 别发注定失败的请求，直接提示重新扫码
+    ///   - 正常                  → true
+    ///
+    /// 以前只在 `Session.IsLoggedIn`（Cookie 非空）就放行，于是登录态被服务端作废后：
+    ///   · 关注流还能出内容（follow/feed 对失效凭据更宽松）
+    ///   · 喜欢/收藏走 profile/self 拿 sec_uid，直接空
+    /// 用户看到的就是"关注有，喜欢/收藏没有"。
+    /// </summary>
+    private bool EnsureLoginUsable()
+    {
+        if (_client.Session?.IsLoggedIn != true)
+        {
+            SetStatus("需要先登录：设置 → 账号 → 扫码登录");
+            return false;
+        }
+        if (LoginHealth.Current == LoginHealth.State.Expired)
+        {
+            SetStatus("登录已失效：设置 → 账号 → 扫码重新登录");
+            return false;
+        }
+        return true;
     }
 
     private void ShowInfo(Aweme item)

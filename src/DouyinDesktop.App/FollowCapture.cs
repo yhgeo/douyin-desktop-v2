@@ -9,17 +9,17 @@ using Microsoft.Web.WebView2.Wpf;
 namespace DouyinDesktop.App;
 
 /// <summary>
-/// 抓浏览器里"点关注"发出的请求（URL、方法、头、表单 body）。
+/// 抓浏览器"点关注 / 取关"发出的真实请求：URL、方法、全部请求头、表单 body、
+/// 以及服务端返回的状态码和响应体。
 ///
-/// 为什么需要：`/aweme/v1/web/commit/follow/user/` 这条路径是 2026-12-20
-/// 用无效 sec_uid 逐条试出来的（其余候选全是 404 Janus），但当时登录态失效
-/// （`profile/self` 回 8），没法验证参数/头到底对不对。
-/// 登录恢复后再点一次关注若不对，就用这个抓一次真实请求。
+/// 为什么要抓：`/aweme/v1/web/commit/follow/user/` 的路径确定存在，但我们自己拼的
+/// POST 请求被服务端回 403，而且紧接着账号登录态就被作废（2026-12-20 实测）。
+/// 说明请求格式和浏览器不一致 —— 得看真实的那一条长什么样。
 ///
 /// 用法：DouyinDesktop.exe --capture-follow
-///   窗口里：打开任意视频 → 作者旁边点「关注」
-///   （如果显示「已关注」，先点它取消、再点关注，能同时抓到关注和取关两个）
-///   然后点上方「完成抓包并退出」。
+///   窗口里：未登录就先扫码登录 → 打开任意视频 → 点作者旁「关注」
+///   （已关注就先点「已关注」取消、再点关注，两种请求都能抓到）
+///   → 点上方「完成抓包并退出」
 /// 产物：data\follow-capture.json
 /// </summary>
 public static class FollowCapture
@@ -27,9 +27,20 @@ public static class FollowCapture
     private static readonly string OutPath =
         Path.Combine(DouyinPaths.DataDirectory, "follow-capture.json");
 
+    private sealed class Entry
+    {
+        public string Url { get; set; } = "";
+        public string Method { get; set; } = "";
+        public Dictionary<string, string> Headers { get; set; } = new();
+        public string PostData { get; set; } = "";
+        public int Status { get; set; }
+        public string ResponseBody { get; set; } = "";
+    }
+
+    /// <summary>只认关注相关的路径（提交关注 / 关系链），别的接口不记。</summary>
     private static bool IsFollowPath(string path)
         => path.Contains("/aweme/v1/web/commit/follow", StringComparison.OrdinalIgnoreCase)
-           || path.Contains("/aweme/v1/web/user/follow", StringComparison.OrdinalIgnoreCase)
+           || path.Contains("/aweme/v1/web/follow/", StringComparison.OrdinalIgnoreCase)
            || path.Contains("/aweme/v1/web/relation/follow", StringComparison.OrdinalIgnoreCase);
 
     public static async Task<bool> CaptureAsync(int timeoutSeconds = 300)
@@ -49,27 +60,16 @@ public static class FollowCapture
         string dir = DouyinPaths.WebViewDirectory;
         Directory.CreateDirectory(dir);
 
-        var captured = new List<object>();
+        var entries = new List<Entry>();
+        var byRequestId = new Dictionary<string, Entry>(StringComparer.Ordinal);
         var seenPaths = new List<string>();
-        var capturedKeys = new HashSet<string>(StringComparer.Ordinal);
         var done = new TaskCompletionSource<bool>();
         Window? host = null;
         TextBlock? hint = null;
 
-        bool TryAdd(string uri, string method, Dictionary<string, string> headers,
-                    string path, string postData)
-        {
-            // 同一个 URL 可能被 CDP 和 WebResourceRequested 各报一遍，按 URL + body 去重
-            string key = uri + "|" + postData;
-            if (!capturedKeys.Add(key)) return false;
-            captured.Add(new { url = uri, method, headers, postData });
-            AppLog.Write($"[抓关注] 第 {captured.Count} 条：{method} {path} body={postData.Length} 字节");
-            return true;
-        }
-
         void Save()
         {
-            if (captured.Count == 0)
+            if (entries.Count == 0)
             {
                 AppLog.Write($"[抓关注] 一条都没抓到。页面发过的接口（{seenPaths.Count} 个）：" +
                              string.Join(" | ", seenPaths.Take(40)));
@@ -82,10 +82,10 @@ public static class FollowCapture
                 File.WriteAllText(OutPath, JsonSerializer.Serialize(new
                 {
                     capturedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),
-                    requests = captured,
+                    requests = entries,
                 }, new JsonSerializerOptions { WriteIndented = true }));
 
-                AppLog.Write($"[抓关注] 抓到 {captured.Count} 条请求，已存 {OutPath}");
+                AppLog.Write($"[抓关注] 抓到 {entries.Count} 条请求，已存 {OutPath}");
             }
             catch (Exception ex)
             {
@@ -107,12 +107,12 @@ public static class FollowCapture
 
             hint = new TextBlock
             {
-                Text = "在下面打开任意视频 → 点作者旁边的「关注」（已关注的先点一下取消、再点关注）→ 然后点右边按钮",
+                Text = "① 页面若要求登录，先扫码登录；② 打开任意视频；③ 点作者旁「关注」（已关注就先点已关注取消，再点一次关注）；④ 抓到了就点右边按钮",
                 VerticalAlignment = VerticalAlignment.Center,
                 FontSize = 13,
                 Foreground = System.Windows.Media.Brushes.Gainsboro,
                 TextWrapping = TextWrapping.Wrap,
-                MaxWidth = 720,
+                MaxWidth = 760,
             };
             bar.Children.Add(hint);
 
@@ -153,7 +153,7 @@ public static class FollowCapture
             host.Closed += (_, _) =>
             {
                 Save();
-                done.TrySetResult(captured.Count > 0);
+                done.TrySetResult(entries.Count > 0);
             };
 
             if (Application.Current is not null) Application.Current.MainWindow = host;
@@ -168,6 +168,8 @@ public static class FollowCapture
             var core = web.CoreWebView2;
             core.Settings.AreDevToolsEnabled = false;
 
+            // sessionid 是会话 Cookie，进程重启就丢；不从 session.json 注入的话页面可能是游客态。
+            // 如果 session.json 里那份已失效，用户可以在页面里重新扫码登录。
             int injected = WebCookieInject.Inject(core, WebCookieInject.LoadLoginCookies());
             AppLog.Write($"[抓关注] 已注入 {injected} 条登录 Cookie");
 
@@ -177,7 +179,7 @@ public static class FollowCapture
             core.NavigationCompleted += (_, e) =>
                 AppLog.Write($"[抓关注] 导航完成：{(e.IsSuccess ? "成功" : "失败 " + e.WebErrorStatus)}");
 
-            // 兜底通道：页面发的任何 /aweme/v1/web/ 都记下路径，抓不到时能看出它到底走了哪条
+            // 兜底通道：记录页面发过的所有 aweme/v1/web 路径，抓不到时能看它到底走了哪条
             core.AddWebResourceRequestedFilter("*aweme/v1/web/*", CoreWebView2WebResourceContext.All);
             core.WebResourceRequested += (_, e) =>
             {
@@ -185,79 +187,121 @@ public static class FollowCapture
                 int q = uri.IndexOf('?');
                 string path = q < 0 ? uri : uri[..q];
                 if (!seenPaths.Contains(path)) seenPaths.Add(path);
-                if (!IsFollowPath(path)) return;
-
-                var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-                foreach (var h in e.Request.Headers) headers[h.Key] = h.Value;
-
-                if (TryAdd(uri, e.Request.Method, headers, path, ""))
-                {
-                    try { hint.Text = $"已抓到 {captured.Count} 条关注请求，可以点右边按钮结束了"; }
-                    catch { }
-                }
             };
 
-            // 主通道：CDP 能拿到 postData（表单 body）——WebResourceRequested 拿不到
+            // 主通道 CDP：能拿到 postData（表单 body）和响应
             try
             {
                 await core.CallDevToolsProtocolMethodAsync("Network.enable", "{}");
-                var netReceiver = core.GetDevToolsProtocolEventReceiver("Network.requestWillBeSent");
-                netReceiver.DevToolsProtocolEventReceived += (_, e) =>
+
+                var reqReceiver = core.GetDevToolsProtocolEventReceiver("Network.requestWillBeSent");
+                reqReceiver.DevToolsProtocolEventReceived += (_, e) =>
                 {
                     try
                     {
                         using var doc = JsonDocument.Parse(e.ParameterObjectAsJson);
-                        if (!doc.RootElement.TryGetProperty("request", out var req)) return;
-
-                        string type = "";
-                        if (doc.RootElement.TryGetProperty("type", out var tp) && tp.ValueKind == JsonValueKind.String)
-                            type = tp.GetString() ?? "";
-
+                        var root = doc.RootElement;
+                        if (!root.TryGetProperty("request", out var req)) return;
                         if (!req.TryGetProperty("url", out var u) || u.ValueKind != JsonValueKind.String) return;
-                        string uri = u.GetString() ?? "";
 
+                        string uri = u.GetString() ?? "";
                         string path;
                         try { path = new Uri(uri).AbsolutePath; } catch { return; }
                         if (!seenPaths.Contains(path)) seenPaths.Add(path);
                         if (!IsFollowPath(path)) return;
 
-                        var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                        var entry = new Entry
+                        {
+                            Url = uri,
+                            Method = req.TryGetProperty("method", out var m) && m.ValueKind == JsonValueKind.String
+                                ? m.GetString() ?? "GET" : "GET",
+                            PostData = req.TryGetProperty("postData", out var pd) && pd.ValueKind == JsonValueKind.String
+                                ? pd.GetString() ?? "" : "",
+                        };
+
                         if (req.TryGetProperty("headers", out var hs) && hs.ValueKind == JsonValueKind.Object)
                         {
                             foreach (var h in hs.EnumerateObject())
                                 if (h.Value.ValueKind == JsonValueKind.String)
-                                    headers[h.Name] = h.Value.GetString() ?? "";
+                                    entry.Headers[h.Name] = h.Value.GetString() ?? "";
                         }
 
-                        string method = req.TryGetProperty("method", out var m) && m.ValueKind == JsonValueKind.String
-                            ? m.GetString() ?? "GET" : "GET";
+                        entries.Add(entry);
 
-                        string postData = req.TryGetProperty("postData", out var pd) && pd.ValueKind == JsonValueKind.String
-                            ? pd.GetString() ?? "" : "";
+                        if (root.TryGetProperty("requestId", out var rid) && rid.ValueKind == JsonValueKind.String)
+                            byRequestId[rid.GetString() ?? ""] = entry;
 
-                        if (TryAdd(uri, method, headers, path, postData))
+                        AppLog.Write($"[抓关注] 抓到第 {entries.Count} 条：{entry.Method} {path} body={entry.PostData.Length}B");
+                        try { hint.Text = $"已抓到 {entries.Count} 条关注请求（{entry.Method}），可以点右边按钮结束了"; }
+                        catch { }
+                    }
+                    catch { }
+                };
+
+                var respReceiver = core.GetDevToolsProtocolEventReceiver("Network.responseReceived");
+                respReceiver.DevToolsProtocolEventReceived += (_, e) =>
+                {
+                    try
+                    {
+                        using var doc = JsonDocument.Parse(e.ParameterObjectAsJson);
+                        var root = doc.RootElement;
+                        if (!root.TryGetProperty("requestId", out var rid) || rid.ValueKind != JsonValueKind.String) return;
+                        if (!byRequestId.TryGetValue(rid.GetString() ?? "", out var entry)) return;
+                        if (!root.TryGetProperty("response", out var resp)) return;
+
+                        if (resp.TryGetProperty("status", out var st) && st.ValueKind == JsonValueKind.Number)
+                            entry.Status = st.GetInt32();
+
+                        AppLog.Write($"[抓关注] 响应 {entry.Method} → HTTP {entry.Status}");
+                    }
+                    catch { }
+                };
+
+                var finishedReceiver = core.GetDevToolsProtocolEventReceiver("Network.loadingFinished");
+                finishedReceiver.DevToolsProtocolEventReceived += (_, e) =>
+                {
+                    try
+                    {
+                        using var doc = JsonDocument.Parse(e.ParameterObjectAsJson);
+                        var root = doc.RootElement;
+                        if (!root.TryGetProperty("requestId", out var rid) || rid.ValueKind != JsonValueKind.String) return;
+
+                        string id = rid.GetString() ?? "";
+                        if (!byRequestId.TryGetValue(id, out var entry)) return;
+
+                        // 响应体要异步取；取不到不影响主记录
+                        _ = Task.Run(async () =>
                         {
                             try
                             {
-                                hint.Text = $"已抓到 {captured.Count} 条关注请求（{type}），可以点右边按钮结束了";
+                                string bodyJson = await core.CallDevToolsProtocolMethodAsync(
+                                    "Network.getResponseBody",
+                                    JsonSerializer.Serialize(new { requestId = id }));
+                                using var bdoc = JsonDocument.Parse(bodyJson);
+                                if (bdoc.RootElement.TryGetProperty("body", out var bd) &&
+                                    bd.ValueKind == JsonValueKind.String)
+                                {
+                                    entry.ResponseBody = bd.GetString() ?? "";
+                                    AppLog.Write($"[抓关注] 响应体 {entry.ResponseBody.Length} 字节：" +
+                                                 entry.ResponseBody[..Math.Min(160, entry.ResponseBody.Length)]);
+                                }
                             }
                             catch { }
-                        }
+                        });
                     }
                     catch { }
                 };
             }
             catch (Exception ex)
             {
-                AppLog.Write("[抓关注] CDP 挂载失败（不影响 WebResourceRequested）：" + ex.Message);
+                AppLog.Write("[抓关注] CDP 挂载失败（不影响路径记录）：" + ex.Message);
             }
 
-            // 打开首页：用户自己点一个视频进去 → 点作者旁边的关注
             core.Navigate("https://www.douyin.com/");
             AppLog.Write("[抓关注] 已导航到抖音首页");
 
             await Task.WhenAny(done.Task, Task.Delay(TimeSpan.FromSeconds(timeoutSeconds)));
-            return captured.Count > 0;
+            return entries.Count > 0;
         }
         catch (Exception ex)
         {
