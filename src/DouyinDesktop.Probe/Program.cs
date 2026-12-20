@@ -673,7 +673,8 @@ if (args.Length > 0 && args[0] == "followtry")
 
         uid = pick.Author!.Uid;
         follow = false;
-        Console.WriteLine($"测试目标：未关注作者 @{pick.AuthorName} uid={uid}（发取关 type=0，状态本就不变）");
+        Console.WriteLine($"测试目标：未关注作者 @{pick.AuthorName} uid={uid} secUid={pick.Author.SecUid}（发取关 type=0，状态本就不变）");
+        if (Environment.GetEnvironmentVariable("PICK_ONLY") == "1") return 0;
     }
 
     int code = await c.FollowAsync(uid, follow);

@@ -3100,8 +3100,7 @@ public partial class MainWindow : Window
         FollowBtn.Foreground = followed
             ? new SolidColorBrush(Color.FromRgb(0x8C, 0x8C, 0x99))
             : Brushes.White;
-        FollowBtn.ToolTip = (followed ? "点击取消关注（C）" : "点击关注这个作者（C）")
-                           + " · 接口核对中，暂不发送请求";
+        FollowBtn.ToolTip = followed ? "点击取消关注（C）" : "点击关注这个作者（C）";
     }
 
     // 注意：方法名不能叫 OnFollowClick —— 标题栏「关注」导航按钮已经用了这个名字。
@@ -3113,44 +3112,30 @@ public partial class MainWindow : Window
         if (_index < 0 || _index >= _items.Count) return;
         var item = _items[_index];
         string secUid = item.Author?.SecUid ?? "";
-        string authorUid = item.Author?.Uid ?? "";
-        if (secUid.Length == 0 || authorUid.Length == 0)
+        if (secUid.Length == 0)
         {
-            SetStatus("拿不到作者 uid，无法关注");
+            SetStatus("拿不到作者信息，无法关注");
             return;
         }
 
         if (!EnsureLoginUsable()) return;
 
-        // ⚠️ 2026-12-20：暂时不要再发请求。
-        // 实测（当天日志）：登录成功后点「关注」，服务端回 HTTP 403，紧接着
-        // 之后的请求就变成「用户未登录」——这个请求把账号登录态弄失效了。
-        // 现按抓包改成了真实格式（body: type + 数字 user_id、带 dtrait 头），
-        // 待用无效 user_id 实测确认不再 403 后再放开。
-        const bool FollowApiReady = false;
-        if (!FollowApiReady)
-        {
-            SetStatus("关注功能正在核对请求格式，暂不可用");
-            return;
-        }
-
         bool target = !IsAuthorFollowed(item);
         SetStatus(target ? $"正在关注 @{item.AuthorName}…" : $"正在取消关注 @{item.AuthorName}…");
 
-        int code = await _client.FollowAsync(authorUid, target);
-        if (code == 0)
+        // 必须走内置浏览器（后台屏幕外 WebView2）：
+        // 纯 HTTP 的 commit/follow/user 缺页面 SDK 的 ticket-guard 签名，
+        // 实测一律回 status_code=8 用户未登录（登录本身正常）。
+        var result = await FollowViaBrowser.SetFollowAsync(secUid, target);
+        if (result.Ok)
         {
             _followOverrides[secUid] = target;
             UpdateFollowVisual(item);
-            SetStatus(target ? $"已关注 @{item.AuthorName}" : $"已取消关注 @{item.AuthorName}");
-        }
-        else if (code == 8)
-        {
-            SetStatus("登录已失效，去 设置 → 账号 重新扫码登录");
+            SetStatus($"{result.Message} @{item.AuthorName}");
         }
         else
         {
-            SetStatus($"{(target ? "关注" : "取关")}失败（{code}）");
+            SetStatus($"{(target ? "关注" : "取关")}失败：{result.Message}");
         }
     }
 
