@@ -183,16 +183,6 @@
                             <TextBlock x:Name="AuthorText" Text="正在连接…" FontSize="22"
                                        FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,0,0,6" />
 
-                            <!-- 关注 / 取关：状态来自 author.follow_status（1 已关注），
-                                 操作后的结果记在 _followOverrides，不回头改 init-only 模型 -->
-                            <StackPanel x:Name="FollowRow" Orientation="Horizontal" Margin="0,0,0,8"
-                                        Visibility="Collapsed">
-                                <Button x:Name="FollowBtn" Content="＋ 关注"
-                                        FontSize="12" Padding="12,4" Cursor="Hand"
-                                        BorderThickness="0" Background="#FE2C55" Foreground="White"
-                                        Focusable="False" Click="OnAuthorFollowClick" />
-                            </StackPanel>
-
                             <!-- IP 属地 · 发布时间 -->
                             <TextBlock x:Name="MetaLine" Style="{StaticResource Caption}"
                                        Margin="0,0,0,12" Visibility="Collapsed" />

@@ -3064,80 +3064,10 @@ public partial class MainWindow : Window
         return Color.FromRgb(Ch(c.R), Ch(c.G), Ch(c.B));
     }
 
-    // ================= 关注 / 取关 =================
-
-    /// <summary>
-    /// 关注/取关的结果覆盖（sec_uid → 是否已关注）。
-    /// `Aweme.Author.FollowStatus` 是 init-only，而且只是"拉列表那一刻"的服务端快照，
-    /// 操作完不能回头改模型，所以本地记一份覆盖值，之后的 ShowInfo 优先查它。
-    /// </summary>
-    private readonly Dictionary<string, bool> _followOverrides = new(StringComparer.Ordinal);
-
-    private bool IsAuthorFollowed(Aweme item)
-    {
-        string secUid = item.Author?.SecUid ?? "";
-        if (secUid.Length > 0 && _followOverrides.TryGetValue(secUid, out bool cached)) return cached;
-        return item.Author?.FollowStatus == 1;
-    }
-
-    private void UpdateFollowVisual(Aweme item)
-    {
-        if (FollowRow is null || FollowBtn is null) return;
-
-        string secUid = item.Author?.SecUid ?? "";
-        if (secUid.Length == 0)
-        {
-            FollowRow.Visibility = Visibility.Collapsed;
-            return;
-        }
-
-        bool followed = IsAuthorFollowed(item);
-        FollowRow.Visibility = Visibility.Visible;
-        FollowBtn.Content = followed ? "已关注" : "＋ 关注";
-        FollowBtn.Background = followed
-            ? new SolidColorBrush(Color.FromRgb(0x22, 0x22, 0x2C))
-            : new SolidColorBrush(Color.FromRgb(0xFE, 0x2C, 0x55));
-        FollowBtn.Foreground = followed
-            ? new SolidColorBrush(Color.FromRgb(0x8C, 0x8C, 0x99))
-            : Brushes.White;
-        FollowBtn.ToolTip = followed ? "点击取消关注（C）" : "点击关注这个作者（C）";
-    }
-
-    // 注意：方法名不能叫 OnFollowClick —— 标题栏「关注」导航按钮已经用了这个名字。
-    private void OnAuthorFollowClick(object sender, RoutedEventArgs e) => _ = ToggleFollowAsync();
-
-    /// <summary>关注 / 取关当前视频的作者。</summary>
-    private async Task ToggleFollowAsync()
-    {
-        if (_index < 0 || _index >= _items.Count) return;
-        var item = _items[_index];
-        string secUid = item.Author?.SecUid ?? "";
-        if (secUid.Length == 0)
-        {
-            SetStatus("拿不到作者信息，无法关注");
-            return;
-        }
-
-        if (!EnsureLoginUsable()) return;
-
-        bool target = !IsAuthorFollowed(item);
-        SetStatus(target ? $"正在关注 @{item.AuthorName}…" : $"正在取消关注 @{item.AuthorName}…");
-
-        // 必须走内置浏览器（后台屏幕外 WebView2）：
-        // 纯 HTTP 的 commit/follow/user 缺页面 SDK 的 ticket-guard 签名，
-        // 实测一律回 status_code=8 用户未登录（登录本身正常）。
-        var result = await FollowViaBrowser.SetFollowAsync(secUid, target);
-        if (result.Ok)
-        {
-            _followOverrides[secUid] = target;
-            UpdateFollowVisual(item);
-            SetStatus($"{result.Message} @{item.AuthorName}");
-        }
-        else
-        {
-            SetStatus($"{(target ? "关注" : "取关")}失败：{result.Message}");
-        }
-    }
+    // 关注 / 取关功能已下线（2026-12-20）：
+    // 页面代点能发出请求，但服务端回 403，并且每次 403 都把登录态踢掉；
+    // 纯 HTTP 拼的请求更是回 status_code=8。见 docs/接口笔记.md 19.8。
+    // 实现见 git 历史（FollowViaBrowser.cs 已删）；DouyinClient.FollowAsync 仍在，未接 UI。
 
     /// <summary>
     /// 统一的"登录能不能用"检查。三个层级：
@@ -3168,7 +3098,6 @@ public partial class MainWindow : Window
     private void ShowInfo(Aweme item)
     {
         AuthorText.Text = "@" + item.AuthorName;
-        UpdateFollowVisual(item);
 
         UpdateMetaLine(item, item.IpLabel);
 
@@ -3499,10 +3428,6 @@ public partial class MainWindow : Window
 
                 case "like":
                     await ToggleLikeAsync();
-                    break;
-
-                case "followAuthor":
-                    await ToggleFollowAsync();
                     break;
 
                 case "login":
