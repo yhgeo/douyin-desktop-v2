@@ -3113,26 +3113,31 @@ public partial class MainWindow : Window
         if (_index < 0 || _index >= _items.Count) return;
         var item = _items[_index];
         string secUid = item.Author?.SecUid ?? "";
-        if (secUid.Length == 0) return;
+        string authorUid = item.Author?.Uid ?? "";
+        if (secUid.Length == 0 || authorUid.Length == 0)
+        {
+            SetStatus("拿不到作者 uid，无法关注");
+            return;
+        }
 
         if (!EnsureLoginUsable()) return;
 
         // ⚠️ 2026-12-20：暂时不要再发请求。
         // 实测（当天日志）：登录成功后点「关注」，服务端回 HTTP 403，紧接着
         // 之后的请求就变成「用户未登录」——这个请求把账号登录态弄失效了。
-        // 在 `--capture-follow` 拿到浏览器真实请求格式之前，这里只提示、不发送，
-        // 避免用户一点就掉登录。
+        // 现按抓包改成了真实格式（body: type + 数字 user_id、带 dtrait 头），
+        // 待用无效 user_id 实测确认不再 403 后再放开。
         const bool FollowApiReady = false;
         if (!FollowApiReady)
         {
-            SetStatus("关注功能正在核对请求格式，暂不可用（需先用 --capture-follow 抓包）");
+            SetStatus("关注功能正在核对请求格式，暂不可用");
             return;
         }
 
         bool target = !IsAuthorFollowed(item);
         SetStatus(target ? $"正在关注 @{item.AuthorName}…" : $"正在取消关注 @{item.AuthorName}…");
 
-        int code = await _client.FollowAsync(secUid, target);
+        int code = await _client.FollowAsync(authorUid, target);
         if (code == 0)
         {
             _followOverrides[secUid] = target;

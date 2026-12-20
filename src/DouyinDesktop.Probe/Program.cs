@@ -634,6 +634,58 @@ if (args.Length > 0 && args[0] == "mobilefeed")
 
 // listcollection（默认收藏夹）：浏览器用的是 POST，之前用 GET 才 404
 // dotnet run --project src/DouyinDesktop.Probe -- listcollection
+// 新格式关注请求实测（用不存在的 user_id，不会真的关注任何人）
+// dotnet run --project src/DouyinDesktop.Probe -- followtry [user_id] [0|1]
+if (args.Length > 0 && args[0] == "followtry")
+{
+    Console.OutputEncoding = System.Text.Encoding.UTF8;
+    string uid = args.Length > 1 ? args[1] : "999999999999999999";
+    bool follow = args.Length <= 2 || args[2] != "0";
+
+    using var c = DouyinClient.Create();
+    c.Log += m => Console.WriteLine("    " + m);
+
+    // 模拟 App：从 secsdk-headers.json 注入 x-tt-session-dtrait 等头
+    c.GetExtraHeaders = () =>
+    {
+        try
+        {
+            var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            string path = Path.Combine(DouyinPaths.DataDirectory, "secsdk-headers.json");
+            if (File.Exists(path))
+                foreach (var kv in JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllText(path)) ?? new())
+                    map[kv.Key] = kv.Value;
+
+            return map;
+        }
+        catch { return null; }
+    };
+
+    if (uid == "auto")
+    {
+        // 找一个**当前未关注**的作者，然后发"取关"（type=0）：
+        // 如果成功（code=0）状态也不变（本来就没关注）——安全的真实用户 id 测试。
+        var feedRes = await c.GetFeedAsync(10);
+        if (!feedRes.Success) { Console.WriteLine("拉推荐失败：" + feedRes.Message); return 1; }
+        var pick = feedRes.Items.FirstOrDefault(a =>
+            !string.IsNullOrEmpty(a.Author?.Uid) && a.Author.FollowStatus == 0);
+        if (pick is null) { Console.WriteLine("没找到未关注的作者"); return 1; }
+
+        uid = pick.Author!.Uid;
+        follow = false;
+        Console.WriteLine($"测试目标：未关注作者 @{pick.AuthorName} uid={uid}（发取关 type=0，状态本就不变）");
+    }
+
+    int code = await c.FollowAsync(uid, follow);
+    Console.WriteLine($"FollowAsync({uid}, {follow}) = {code}");
+
+    // 看这一下有没有把登录态弄掉
+    var (st, body) = await c.GetRawAsync("/aweme/v1/web/user/profile/self/", null, useWebSign: true);
+    bool ok = body.Contains("\"status_code\":0", StringComparison.Ordinal);
+    Console.WriteLine($"复检 profile/self HTTP {st}：登录仍有效 = {ok}");
+    return 0;
+}
+
 // 关注接口探测：用**无效 sec_uid** 试路径存在性（不会真关注任何人）
 // dotnet run --project src/DouyinDesktop.Probe -- followprobe
 if (args.Length > 0 && args[0] == "followprobe")

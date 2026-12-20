@@ -868,55 +868,95 @@ public sealed class DouyinClient : IDisposable
     /// <summary>
     /// 关注 / 取关一个作者。返回 status_code：0 = 成功，8 = 登录失效，其它 = 失败。
     ///
-    /// 路径 `POST /aweme/v1/web/commit/follow/user/` —— 2026-12-20 用无效 sec_uid
-    /// 逐个试出来的：其余候选（commit/user/follow、user/follow、relation/follow…）
-    /// 全是 `404 Unsupported path(Janus)`，只有这条回了业务码。
+    /// 2026-12-20 按真实浏览器抓包（`--capture-follow`）逐项对齐：
+    ///   路径  POST /aweme/v1/web/commit/follow/user/
+    ///   body  `type=1&user_id=%s`（1 关注 / 0 取关；`user_id` 是作者的**数字 uid**，
+    ///         不是 sec_uid；之前错用了 sec_user_id + action，被 Argus 回 403）
+    ///   query 不带任何业务参数；末尾多一个 `uid=md5(自己的数字uid)`（32 位小写 hex）
+    ///   Referer  `https://www.douyin.com/?recommend=1`（本页推荐流，不是作者主页）
+    ///   头   x-secsdk-csrf-token / x-tt-session-dtrait（从 secsdk-headers.json 注入）/
+    ///         uifid；浏览器还带 bd-ticket-guard-*，纯 HTTP 没法生成
     ///
-    /// 参数：`sec_user_id` + `type`（1 关注 / 0 取关）+ `action`（follow/unfollow）。
-    /// 写接口和点赞一样要 CSRF 头 + 正确的 Referer（作者主页）。
-    ///
-    /// ⚠️ 注意：写接口在登录失效时回 `status_code=8`，不是 0——
-    /// 但请以 `profile/self` 为准（点赞那种"回 0 但不生效"的静默情况历史上出现过）。
-    /// 成功后调用方需要本地同步 `Author.FollowStatus`（模型是 init-only，靠调用方记状态）。
+    /// ⚠️ 2026-12-20 事故：老格式（sec_user_id + action）请求被 403 后**整个登录态被作废**。
+    /// 新格式第一次实测务必用**不存在的 user_id**，确认不再 403 再真用。
     /// </summary>
-    public async Task<int> FollowAsync(string secUserId, bool follow, CancellationToken ct = default)
+    public async Task<int> FollowAsync(string userId, bool follow, CancellationToken ct = default)
     {
-        if (string.IsNullOrEmpty(secUserId)) return -1;
+        if (string.IsNullOrEmpty(userId)) return -1;
 
         var session = await EnsureSessionAsync(ct: ct);
+        string selfUid = await GetSelfUidAsync(ct);
 
+        string bv = _profile.BrowserVersion;
         var ps = new List<KeyValuePair<string, string>>
         {
             new("device_platform", "webapp"),
             new("aid", "6383"),
             new("channel", "channel_pc_web"),
-            new("sec_user_id", secUserId),
-            new("type", follow ? "1" : "0"),
-            new("action", follow ? "follow" : "unfollow"),
+            new("pc_client_type", "1"),
+            new("pc_libra_divert", "Windows"),
+            new("update_version_code", "170400"),
+            new("support_h265", "0"),
+            new("support_dash", "1"),
+            new("version_code", "170400"),
+            new("version_name", "17.4.0"),
+            new("cookie_enabled", "true"),
+            new("screen_width", _profile.ScreenWidth.ToString()),
+            new("screen_height", _profile.ScreenHeight.ToString()),
+            new("browser_language", "zh-CN"),
+            new("browser_platform", "Win32"),
+            new("browser_name", "Chrome"),
+            new("browser_version", bv),
+            new("browser_online", "true"),
+            new("engine_name", "Blink"),
+            new("engine_version", bv),
+            new("os_name", "Windows"),
+            new("os_version", "10"),
+            new("cpu_core_num", _profile.CpuCores.ToString()),
+            new("device_memory", _profile.DeviceMemory.ToString()),
+            new("platform", "PC"),
+            new("downlink", "10"),
+            new("effective_type", "4g"),
+            new("round_trip_time", "0"),
+            new("webid", _profile.EffectiveWebId),
         };
-        ps.AddRange(_profile.PlatformParams());
-        ps.Add(new("webid", _profile.EffectiveWebId));
+
+        string uifid = session.EffectiveUifid;
+        if (!string.IsNullOrEmpty(uifid)) ps.Add(new("uifid", uifid));
         ps.Add(new("msToken", session.MsToken));
+
+        // 浏览器请求里的 uid 参数 = md5(自己的数字 uid)，32 位小写 hex。
+        // 放进签名输入里（签完再拼 a_bogus / verifyFp / fp）
+        if (selfUid.Length > 0)
+        {
+            string hash = Convert.ToHexString(
+                System.Security.Cryptography.MD5.HashData(Encoding.UTF8.GetBytes(selfUid))).ToLowerInvariant();
+            ps.Add(new("uid", hash));
+        }
 
         string query = UrlCodec.ToQuery(ps);
         string abogus = _signer.SignQuery(query, "", "www.douyin.com");
-        string url = $"https://www.douyin.com/aweme/v1/web/commit/follow/user/?{query}" +
-                     $"&a_bogus={UrlCodec.Quote(abogus)}" +
-                     $"&verifyFp={session.EffectiveSvWebId}&fp={session.EffectiveSvWebId}";
+        query += $"&a_bogus={UrlCodec.Quote(abogus)}" +
+                 $"&verifyFp={session.EffectiveSvWebId}&fp={session.EffectiveSvWebId}";
 
-        string form = $"sec_user_id={Uri.EscapeDataString(secUserId)}" +
-                      $"&type={(follow ? "1" : "0")}" +
-                      $"&action={(follow ? "follow" : "unfollow")}";
+        string url = $"https://www.douyin.com/aweme/v1/web/commit/follow/user/?{query}";
+
+        string form = $"type={(follow ? "1" : "0")}&user_id={Uri.EscapeDataString(userId)}";
 
         using var req = new HttpRequestMessage(HttpMethod.Post, url)
         {
-            Content = new StringContent(form, System.Text.Encoding.UTF8,
+            Content = new StringContent(form, Encoding.UTF8,
                 "application/x-www-form-urlencoded"),
         };
         AddBrowserHeaders(req, session);
         AddSecsdkHeaders(req);
+
+        // 浏览器发的 uifid 是独立请求头，不只是 query 参数
+        if (!string.IsNullOrEmpty(uifid))
+            req.Headers.TryAddWithoutValidation("uifid", uifid);
+
         req.Headers.Remove("Referer");
-        req.Headers.TryAddWithoutValidation("Referer", $"https://www.douyin.com/user/{secUserId}");
+        req.Headers.TryAddWithoutValidation("Referer", "https://www.douyin.com/?recommend=1");
         req.Headers.TryAddWithoutValidation("Origin", "https://www.douyin.com");
 
         if (!req.Headers.Contains("x-secsdk-csrf-token"))
@@ -932,7 +972,8 @@ public sealed class DouyinClient : IDisposable
             string body = await resp.Content.ReadAsStringAsync(ct);
             if (!resp.IsSuccessStatusCode)
             {
-                Log?.Invoke($"关注 HTTP {(int)resp.StatusCode}");
+                Log?.Invoke($"关注 HTTP {(int)resp.StatusCode}，{body.Length} 字节：" +
+                            (body.Length > 0 ? body[..Math.Min(160, body.Length)] : "(空 body)"));
                 return -1;
             }
 
@@ -1773,6 +1814,17 @@ public sealed class DouyinClient : IDisposable
     /// <summary>自己的 sec_uid。登录后从 profile/self 取一次就缓存。</summary>
     private string _selfSecUid = "";
 
+    /// <summary>自己的数字 uid（关注接口 body 里要的是作者的 **数字 uid**，不是 sec_uid）。</summary>
+    private string _selfUid = "";
+
+    /// <summary>自己的数字 uid（profile/self 的 user.uid）。关注请求的 `uid` 查询参数用。</summary>
+    public async Task<string> GetSelfUidAsync(CancellationToken ct = default)
+    {
+        if (_selfUid.Length > 0) return _selfUid;
+        await GetSelfSecUidAsync(ct);
+        return _selfUid;
+    }
+
     /// <summary>第一个收藏夹的 id（"我的收藏"默认夹）。</summary>
     private string _collectsId = "";
 
@@ -1799,6 +1851,15 @@ public sealed class DouyinClient : IDisposable
                 user.TryGetProperty("sec_uid", out var su) && su.ValueKind == JsonValueKind.String)
             {
                 _selfSecUid = su.GetString() ?? "";
+                if (user.TryGetProperty("uid", out var uidElem))
+                {
+                    _selfUid = uidElem.ValueKind switch
+                    {
+                        JsonValueKind.String => uidElem.GetString() ?? "",
+                        JsonValueKind.Number => uidElem.GetRawText(),
+                        _ => "",
+                    };
+                }
                 if (_selfSecUid.Length > 0)
                 {
                     string nick = user.TryGetProperty("nickname", out var nk) ? nk.GetString() ?? "" : "";
@@ -1818,6 +1879,7 @@ public sealed class DouyinClient : IDisposable
     public void ClearSelfIdentity()
     {
         _selfSecUid = "";
+        _selfUid = "";
         _collectsId = "";
     }
 
