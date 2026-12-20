@@ -36,6 +36,14 @@ public partial class App : Application
             return;
         }
 
+        // --follow-test=<secUid>[,0|1]：屏幕外跑一次关注/取关（开发验证用）
+        if (e.Args.FirstOrDefault(a => a.StartsWith("--follow-test=", StringComparison.Ordinal)) is { } ft)
+        {
+            ShutdownMode = ShutdownMode.OnExplicitShutdown;
+            RunFollowTest(ft["--follow-test=".Length..]);
+            return;
+        }
+
         // --capture-follow：抓浏览器"点关注"发出的请求（含表单 body）
         if (e.Args.Contains("--capture-follow"))
         {
@@ -121,6 +129,20 @@ public partial class App : Application
         {
             Shutdown();
         }
+    }
+
+    private async void RunFollowTest(string spec)
+    {
+        try
+        {
+            string[] parts = spec.Split(',');
+            bool follow = parts.Length > 1 && parts[1] == "1";
+            AppLog.Write($"[关注测试] {parts[0]} follow={follow}");
+            var r = await FollowViaBrowser.SetFollowAsync(parts[0], follow);
+            AppLog.Write($"[关注测试] 结果 ok={r.Ok} msg={r.Message}");
+        }
+        catch (Exception ex) { AppLog.Write("[关注测试] 异常：" + ex); }
+        finally { Shutdown(); }
     }
 
     /// <summary>抓"点关注"请求：打开抖音首页，用户点视频 → 点关注 → 完成。</summary>

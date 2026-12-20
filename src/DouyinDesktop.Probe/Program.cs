@@ -634,6 +634,20 @@ if (args.Length > 0 && args[0] == "mobilefeed")
 
 // listcollection（默认收藏夹）：浏览器用的是 POST，之前用 GET 才 404
 // dotnet run --project src/DouyinDesktop.Probe -- listcollection
+// 从"关注流"里挑一个已关注的作者（用于验证取关→再关注）
+// dotnet run --project src/DouyinDesktop.Probe -- pickfollowed
+if (args.Length > 0 && args[0] == "pickfollowed")
+{
+    Console.OutputEncoding = System.Text.Encoding.UTF8;
+    using var c = DouyinClient.Create();
+    c.Log += m => Console.WriteLine("    " + m);
+    var r = await c.GetFeedScrollAsync(10, 2, "follow/feed");
+    if (!r.Success) { Console.WriteLine("关注流失败：" + r.Message); return 1; }
+    foreach (var a in r.Items.Take(3))
+        Console.WriteLine($"AUTHOR {a.AuthorName} secUid={a.Author?.SecUid} uid={a.Author?.Uid} fs={a.Author?.FollowStatus}");
+    return 0;
+}
+
 // 新格式关注请求实测（用不存在的 user_id，不会真的关注任何人）
 // dotnet run --project src/DouyinDesktop.Probe -- followtry [user_id] [0|1]
 if (args.Length > 0 && args[0] == "followtry")

@@ -84,7 +84,9 @@ public static class FollowViaBrowser
         {
             host = new Window
             {
-                Width = 520, Height = 760, Left = -32000, Top = -32000,
+                // 必须接近桌面宽度：520 宽时抖音桌面布局会把关注按钮挤到视口外（x≈854），
+                // CDP 的鼠标坐标相对视口 → 点空。实测踩过（19:35 按钮坐标 854,164）。
+                Width = 1280, Height = 900, Left = -32000, Top = -32000,
                 ShowInTaskbar = false, WindowStyle = WindowStyle.None, ShowActivated = false,
             };
             web = new WebView2();
@@ -100,16 +102,16 @@ public static class FollowViaBrowser
             var core = web.CoreWebView2!;
             core.Settings.AreDevToolsEnabled = false;
 
-            // 清掉 WebView2 档案里的旧 Cookie 再注入当前会话：
-            // 旧 Cookie 里残留的 __ac_* 会触发「验证码中间页」；只清不注又是游客态。
-            core.CookieManager.DeleteAllCookies();
-            await Task.Delay(250);
+            // 和 --capture-follow 窗口保持一致：只注入、不删旧 Cookie。
+            // （2026-12-20 19:40 实测 DeleteAllCookies 后再注入，页面能显示已登录，
+            //   但点关注时接口回 403 并紧接着把登录态弄失效——疑似删 Cookie 破坏了
+            //   ticket-guard / secsdk 的本地状态；18:06 抓包窗口"只注入不删"点关注是 200。）
             int injected = WebCookieInject.Inject(core, WebCookieInject.LoadLoginCookies());
             AppLog.Write($"[关注页] 注入 {injected} 条 Cookie");
             await Task.Delay(300);
 
             // 监听关注接口的响应（判断到底有没有发出去 / 服务端怎么说）
-            int apiStatus = -1;
+            var apiStatuses = new List<string>();
             var apiIds = new HashSet<string>();
             try
             {
@@ -140,8 +142,12 @@ public static class FollowViaBrowser
                         bool ours;
                         lock (apiIds) ours = apiIds.Contains(rid);
                         if (!ours) return;
-                        apiStatus = root.GetProperty("response").GetProperty("status").GetInt32();
-                        AppLog.Write($"[关注页] 关注接口响应 HTTP {apiStatus}");
+                        int st = root.GetProperty("response").GetProperty("status").GetInt32();
+                        string mth = root.TryGetProperty("response", out var rsp) && rsp.TryGetProperty("url", out var ru)
+                            ? ru.GetString() ?? "" : "";
+                        string note = $"HTTP {st}";
+                        lock (apiStatuses) apiStatuses.Add(note);
+                        AppLog.Write($"[关注页] 关注接口响应 {note}");
                     }
                     catch { }
                 };
@@ -189,6 +195,7 @@ public static class FollowViaBrowser
                 return new FollowResult(false, msg);
             }
 
+            AppLog.Write($"[关注页] 状态={state} needLogin={needLogin}");
             bool currentlyFollowed = IsFollowedText(state);
             if (currentlyFollowed == follow)
             {
@@ -196,8 +203,66 @@ public static class FollowViaBrowser
                 return new FollowResult(true, follow ? "已经是关注状态" : "已经是未关注状态");
             }
 
-            AppLog.Write($"[关注页] 当前={state}，目标={(follow ? "关注" : "取关")}，点击 ({cx},{cy})");
+            // 滚动到可见 + 重新量坐标（页面布局在窗口大小不同时按钮位置也会变）
+            string pre = await core.ExecuteScriptAsync(@"
+(() => {
+  try {
+    const b = [...document.querySelectorAll('button')].find(b => {
+      const r = b.getBoundingClientRect();
+      return r.width > 0 && r.height > 0 && ['关注','已关注','互相关注','回关'].includes((b.innerText||'').trim());
+    });
+    if (!b) return JSON.stringify({ ok:false });
+    b.scrollIntoView({ block: 'center', inline: 'center' });
+    const r = b.getBoundingClientRect();
+    return JSON.stringify({ ok:true, x: Math.round(r.x + r.width/2), y: Math.round(r.y + r.height/2),
+                            vw: document.documentElement.clientWidth, vh: document.documentElement.clientHeight });
+  } catch(e) { return JSON.stringify({ ok:false, err:String(e) }); }
+})()");
+            string preInner = JsonSerializer.Deserialize<string>(pre) ?? pre;
+            using (var pd = JsonDocument.Parse(preInner))
+            {
+                if (pd.RootElement.TryGetProperty("ok", out var okEl) && okEl.ValueKind == JsonValueKind.True)
+                {
+                    cx = pd.RootElement.GetProperty("x").GetInt32();
+                    cy = pd.RootElement.GetProperty("y").GetInt32();
+                    AppLog.Write($"[关注页] 当前={state}，目标={(follow ? "关注" : "取关")}，点击 ({cx},{cy}) " +
+                                 $"视口 {pd.RootElement.GetProperty("vw")}x{pd.RootElement.GetProperty("vh")}");
+                }
+                else
+                {
+                    AppLog.Write("[关注页] 找不到按钮（滚动态）：" + preInner);
+                }
+            }
+            // 诊断：点之前装监听、看坐标处是什么元素
+            try
+            {
+                await core.ExecuteScriptAsync(@"
+(() => {
+  window.__clicks = [];
+  window.addEventListener('click', e => window.__clicks.push({
+    tag: e.target && e.target.tagName, cls: String((e.target && e.target.className) || '').slice(0, 60),
+    trusted: e.isTrusted, x: e.clientX, y: e.clientY
+  }), true);
+})()");
+                string hit = await core.ExecuteScriptAsync($@"
+(() => {{
+  const e = document.elementFromPoint({cx}, {cy});
+  return JSON.stringify({{ tag: e ? e.tagName : null, cls: e ? String(e.className||'').slice(0,60) : '',
+                         txt: e ? (e.innerText||'').trim().slice(0,20) : '', dpr: window.devicePixelRatio }});
+}})()");
+                AppLog.Write("[关注页] 点击点元素：" + (JsonSerializer.Deserialize<string>(hit) ?? hit));
+            }
+            catch { }
+
             await CdpClickAsync(core, cx, cy);
+
+            try
+            {
+                await Task.Delay(300);
+                string got = await core.ExecuteScriptAsync("JSON.stringify(window.__clicks || [])");
+                AppLog.Write("[关注页] 页面收到的 click：" + (JsonSerializer.Deserialize<string>(got) ?? got));
+            }
+            catch { }
 
             // 取关：点「已关注」后有的版本会弹一个小菜单，里面有「取消关注」——再点一次
             if (!follow)
@@ -232,9 +297,30 @@ public static class FollowViaBrowser
                 catch { }
             }
 
-            AppLog.Write($"[关注页] 完成：状态 {state} → {finalState}，apiStatus={apiStatus}，ok={ok}");
+            if (!ok)
+            {
+                try
+                {
+                    string diag = await core.ExecuteScriptAsync(@"
+(() => { try {
+  const bs = [...document.querySelectorAll('button')].filter(b => b.getBoundingClientRect().width > 0)
+    .map(b => (b.innerText || '').trim()).filter(Boolean).slice(0, 25);
+  const body = (document.body ? document.body.innerText : '').replace(/\n/g, ' ').slice(0, 260);
+  const dlg = [...document.querySelectorAll('div,span,button')].filter(e => {
+    const r = e.getBoundingClientRect();
+    const t = (e.innerText || '').trim();
+    return r.width > 0 && r.height > 0 && t.length < 14 && /验证|取消关注|确定|登录|异常/.test(t);
+  }).map(e => (e.innerText || '').trim()).slice(0, 10);
+  return JSON.stringify({ bs, dlg, body });
+} catch(e) { return JSON.stringify({ err: String(e) }); } })()");
+                    AppLog.Write("[关注页] 失败现场：" + (JsonSerializer.Deserialize<string>(diag) ?? diag));
+                }
+                catch { }
+            }
+            string apiSummary = string.Join(",", apiStatuses);
+            AppLog.Write($"[关注页] 完成：状态 {state} → {finalState}，api=[{apiSummary}]，ok={ok}");
             if (ok) return new FollowResult(true, follow ? "已关注" : "已取消关注");
-            if (apiStatus == 403) return new FollowResult(false, "被风控拦了（HTTP 403），稍后再试");
+            if (apiStatuses.Any(x => x.Contains("403"))) return new FollowResult(false, "被风控拦了（HTTP 403），稍后再试");
             return new FollowResult(false, $"操作没生效（按钮状态还是「{finalState}」）");
         }
         finally
