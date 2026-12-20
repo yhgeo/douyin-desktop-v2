@@ -36,6 +36,14 @@ public partial class App : Application
             return;
         }
 
+        // --capture-follow：抓浏览器"点关注"发出的请求（含表单 body）
+        if (e.Args.Contains("--capture-follow"))
+        {
+            ShutdownMode = ShutdownMode.OnExplicitShutdown;
+            RunCaptureFollow();
+            return;
+        }
+
         // --capture-collect：打开收藏页抓全部请求（找"默认收藏夹"到底走哪条接口）
         if (e.Args.Contains("--capture-collect"))
         {
@@ -112,6 +120,23 @@ public partial class App : Application
         finally
         {
             Shutdown();
+        }
+    }
+
+    /// <summary>抓"点关注"请求：打开抖音首页，用户点视频 → 点关注 → 完成。</summary>
+    private async void RunCaptureFollow()
+    {
+        try
+        {
+            AppLog.Write("[抓关注] 开始");
+            bool ok = await FollowCapture.CaptureAsync();
+            AppLog.Write(ok ? "[抓关注] 完成" : "[抓关注] 失败");
+            Shutdown(ok ? 0 : 1);
+        }
+        catch (Exception ex)
+        {
+            AppLog.Write("[抓关注] 异常：" + ex);
+            Shutdown(1);
         }
     }
 

@@ -634,6 +634,58 @@ if (args.Length > 0 && args[0] == "mobilefeed")
 
 // listcollection（默认收藏夹）：浏览器用的是 POST，之前用 GET 才 404
 // dotnet run --project src/DouyinDesktop.Probe -- listcollection
+// 关注接口探测：用**无效 sec_uid** 试路径存在性（不会真关注任何人）
+// dotnet run --project src/DouyinDesktop.Probe -- followprobe
+if (args.Length > 0 && args[0] == "followprobe")
+{
+    Console.OutputEncoding = System.Text.Encoding.UTF8;
+    using var c = DouyinClient.Create();
+    c.Log += m => Console.WriteLine("    " + m);
+
+    // 故意用无效值：路径对了会回参数/业务错误，路径错了回 404 Janus
+    const string FakeSecUid = "MS4wLjABAAAA_probe_invalid_secuid_000000";
+
+    string[] paths =
+    {
+        "/aweme/v1/web/commit/follow/user/",
+        "/aweme/v1/web/commit/user/follow/",
+        "/aweme/v1/web/user/follow/",
+        "/aweme/v1/web/relation/follow/",
+        "/aweme/v1/web/follow/user/",
+        "/aweme/v1/web/commit/follow/",
+        "/aweme/v1/web/aweme/follow/",
+        "/aweme/v1/web/relation/commit/follow/",
+    };
+
+    var qs = new[]
+    {
+        new KeyValuePair<string, string>("sec_user_id", FakeSecUid),
+        new KeyValuePair<string, string>("type", "1"),
+        new KeyValuePair<string, string>("action", "follow"),
+    };
+
+    foreach (string path in paths)
+    {
+        try
+        {
+            var (gst, gbody) = await c.GetRawAsync(path, qs, useWebSign: true);
+            string gs = gbody.Length > 130 ? gbody[..130].Replace('\n', ' ') : gbody;
+            Console.WriteLine($"GET  {path}\n     HTTP {gst} {gbody.Length}B {gs}");
+
+            string form = string.Join("&", qs.Select(kv => $"{kv.Key}={Uri.EscapeDataString(kv.Value)}"));
+            var (pst, pbody) = await c.PostRawAsync(path, form, qs, useWebSign: true);
+            string ps = pbody.Length > 130 ? pbody[..130].Replace('\n', ' ') : pbody;
+            Console.WriteLine($"POST {path}\n     HTTP {pst} {pbody.Length}B {ps}");
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"{path}\n     异常：{ex.Message}");
+        }
+        await Task.Delay(700);
+    }
+    return 0;
+}
+
 if (args.Length > 0 && args[0] == "listcollection")
 {
     Console.OutputEncoding = System.Text.Encoding.UTF8;

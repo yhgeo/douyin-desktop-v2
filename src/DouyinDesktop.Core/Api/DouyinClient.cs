@@ -866,6 +866,92 @@ public sealed class DouyinClient : IDisposable
         => await DiggRawAsync(awemeId, like, ct) == 0;
 
     /// <summary>
+    /// 关注 / 取关一个作者。返回 status_code：0 = 成功，8 = 登录失效，其它 = 失败。
+    ///
+    /// 路径 `POST /aweme/v1/web/commit/follow/user/` —— 2026-12-20 用无效 sec_uid
+    /// 逐个试出来的：其余候选（commit/user/follow、user/follow、relation/follow…）
+    /// 全是 `404 Unsupported path(Janus)`，只有这条回了业务码。
+    ///
+    /// 参数：`sec_user_id` + `type`（1 关注 / 0 取关）+ `action`（follow/unfollow）。
+    /// 写接口和点赞一样要 CSRF 头 + 正确的 Referer（作者主页）。
+    ///
+    /// ⚠️ 注意：写接口在登录失效时回 `status_code=8`，不是 0——
+    /// 但请以 `profile/self` 为准（点赞那种"回 0 但不生效"的静默情况历史上出现过）。
+    /// 成功后调用方需要本地同步 `Author.FollowStatus`（模型是 init-only，靠调用方记状态）。
+    /// </summary>
+    public async Task<int> FollowAsync(string secUserId, bool follow, CancellationToken ct = default)
+    {
+        if (string.IsNullOrEmpty(secUserId)) return -1;
+
+        var session = await EnsureSessionAsync(ct: ct);
+
+        var ps = new List<KeyValuePair<string, string>>
+        {
+            new("device_platform", "webapp"),
+            new("aid", "6383"),
+            new("channel", "channel_pc_web"),
+            new("sec_user_id", secUserId),
+            new("type", follow ? "1" : "0"),
+            new("action", follow ? "follow" : "unfollow"),
+        };
+        ps.AddRange(_profile.PlatformParams());
+        ps.Add(new("webid", _profile.EffectiveWebId));
+        ps.Add(new("msToken", session.MsToken));
+
+        string query = UrlCodec.ToQuery(ps);
+        string abogus = _signer.SignQuery(query, "", "www.douyin.com");
+        string url = $"https://www.douyin.com/aweme/v1/web/commit/follow/user/?{query}" +
+                     $"&a_bogus={UrlCodec.Quote(abogus)}" +
+                     $"&verifyFp={session.EffectiveSvWebId}&fp={session.EffectiveSvWebId}";
+
+        string form = $"sec_user_id={Uri.EscapeDataString(secUserId)}" +
+                      $"&type={(follow ? "1" : "0")}" +
+                      $"&action={(follow ? "follow" : "unfollow")}";
+
+        using var req = new HttpRequestMessage(HttpMethod.Post, url)
+        {
+            Content = new StringContent(form, System.Text.Encoding.UTF8,
+                "application/x-www-form-urlencoded"),
+        };
+        AddBrowserHeaders(req, session);
+        AddSecsdkHeaders(req);
+        req.Headers.Remove("Referer");
+        req.Headers.TryAddWithoutValidation("Referer", $"https://www.douyin.com/user/{secUserId}");
+        req.Headers.TryAddWithoutValidation("Origin", "https://www.douyin.com");
+
+        if (!req.Headers.Contains("x-secsdk-csrf-token"))
+        {
+            string csrf = CookieValue(session.LoginCookies, "passport_csrf_token");
+            if (csrf.Length > 0)
+                req.Headers.TryAddWithoutValidation("x-secsdk-csrf-token", csrf);
+        }
+
+        try
+        {
+            using var resp = await _http.SendAsync(req, ct);
+            string body = await resp.Content.ReadAsStringAsync(ct);
+            if (!resp.IsSuccessStatusCode)
+            {
+                Log?.Invoke($"关注 HTTP {(int)resp.StatusCode}");
+                return -1;
+            }
+
+            int code = TryReadStatusCode(body, out int sc) ? sc : -1;
+            Log?.Invoke(code == 0
+                ? $"{(follow ? "关注" : "取关")}成功"
+                : $"{(follow ? "关注" : "取关")} status_code={code}：{body[..Math.Min(200, body.Length)]}");
+
+            if (code == 8) ReportLoginExpired();
+            return code;
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
+        {
+            Log?.Invoke("关注失败：" + ex.Message);
+            return -1;
+        }
+    }
+
+    /// <summary>
     /// 播放上报：把"这条看了多久"回传给抖音。
     ///
     /// 推荐系统靠观看时长算兴趣权重——只看不报，服务端只知道你"点开过"，
@@ -2009,6 +2095,79 @@ public sealed class DouyinClient : IDisposable
     /// 只给探针用——排查"某个接口到底返回什么"时，比一个个加专用方法快得多。
     /// 不做解析，也不吞异常（网络错误直接抛，让调用方看见）。
     /// </summary>
+    /// <summary>
+    /// 探针专用：完全自定义 method / 签名开关 / csrf / Referer / 额外头，返回状态码、body 和响应头。
+    /// 排查某个写接口为什么 403 时用得上（403 的提示往往只在响应头里）。
+    /// </summary>
+    public async Task<(int Status, string Body, Dictionary<string, string> Headers)> GetRawExAsync(
+        string path, IEnumerable<KeyValuePair<string, string>>? extra = null,
+        string method = "GET", bool useWebSign = false, bool csrf = false,
+        string? referer = null, string formBody = "",
+        Dictionary<string, string>? addHeaders = null, CancellationToken ct = default)
+    {
+        var session = await EnsureSessionAsync(ct: ct);
+
+        var ps = new List<KeyValuePair<string, string>>
+        {
+            new("device_platform", "webapp"),
+            new("aid", "6383"),
+            new("channel", "channel_pc_web"),
+        };
+        if (extra is not null) ps.AddRange(extra);
+        ps.AddRange(_profile.PlatformParams());
+        ps.Add(new("webid", _profile.EffectiveWebId));
+
+        string uifid = session.EffectiveUifid;
+        if (!string.IsNullOrEmpty(uifid)) ps.Add(new("uifid", uifid));
+        ps.Add(new("msToken", session.MsToken));
+
+        string query = UrlCodec.ToQuery(ps);
+        string abogus = _signer.SignQuery(query, "", "www.douyin.com");
+        query += $"&a_bogus={UrlCodec.Quote(abogus)}" +
+                 $"&verifyFp={session.EffectiveSvWebId}&fp={session.EffectiveSvWebId}";
+
+        string url = useWebSign
+            ? WebSign.SignUrl("https://www.douyin.com" + path, query, uifid)
+            : "https://www.douyin.com" + path + "?" + query;
+
+        using var req = new HttpRequestMessage(
+            method.Equals("POST", StringComparison.OrdinalIgnoreCase) ? HttpMethod.Post : HttpMethod.Get, url);
+
+        if (method.Equals("POST", StringComparison.OrdinalIgnoreCase))
+        {
+            req.Content = new StringContent(formBody ?? "",
+                System.Text.Encoding.UTF8, "application/x-www-form-urlencoded");
+        }
+
+        AddBrowserHeaders(req, session);
+        AddSecsdkHeaders(req);
+
+        if (!string.IsNullOrEmpty(referer))
+        {
+            req.Headers.Remove("Referer");
+            req.Headers.TryAddWithoutValidation("Referer", referer);
+        }
+
+        if (csrf)
+        {
+            if (!req.Headers.Contains("x-secsdk-csrf-token"))
+                req.Headers.TryAddWithoutValidation("x-secsdk-csrf-token", "DOWNGRADE");
+        }
+
+        if (addHeaders is not null)
+            foreach (var (k, v) in addHeaders)
+                req.Headers.TryAddWithoutValidation(k, v);
+
+        using var resp = await _http.SendAsync(req, ct);
+        string body = await resp.Content.ReadAsStringAsync(ct);
+
+        var hs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var h in resp.Headers) hs[h.Key] = string.Join(",", h.Value);
+        foreach (var h in resp.Content.Headers) hs[h.Key] = string.Join(",", h.Value);
+
+        return ((int)resp.StatusCode, body, hs);
+    }
+
     public async Task<(int Status, string Body)> GetRawAsync(
         string path, IEnumerable<KeyValuePair<string, string>>? extra = null,
         bool useWebSign = false, string? referer = null, CancellationToken ct = default)
